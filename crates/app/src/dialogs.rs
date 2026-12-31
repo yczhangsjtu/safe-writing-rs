@@ -23,7 +23,6 @@ type DialogOkAction = Rc<dyn Fn(&mut Window, &mut App) -> bool>;
 pub enum PasswordPromptMode {
     NewFile,
     Unlock,
-    ChangePassword,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -77,7 +76,6 @@ pub fn open_password_prompt(
     let title = match mode {
         PasswordPromptMode::NewFile => "Create New File".to_string(),
         PasswordPromptMode::Unlock => format!("Unlock: {filename}"),
-        PasswordPromptMode::ChangePassword => "Change Password".to_string(),
     };
 
     let pw = cx.new(|cx| {
@@ -105,10 +103,7 @@ pub fn open_password_prompt(
             .default_value("")
     });
 
-    let show_change = Rc::new(std::cell::Cell::new(matches!(
-        mode,
-        PasswordPromptMode::ChangePassword
-    )));
+    let show_change = Rc::new(std::cell::Cell::new(false));
     let focus_new_once = Rc::new(std::cell::Cell::new(false));
     let err: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
     let on_submit = Rc::new(on_submit);
@@ -154,17 +149,6 @@ pub fn open_password_prompt(
                         Ok((p1, None))
                     }
                 }
-                PasswordPromptMode::ChangePassword => {
-                    if p1.is_empty() {
-                        Err("Password required".to_string())
-                    } else if n1.is_empty() {
-                        Err("New password required".to_string())
-                    } else if n1 != n2 {
-                        Err("New passwords do not match".to_string())
-                    } else {
-                        Ok((p1, Some(n1)))
-                    }
-                }
             };
             match result {
                 Ok((a, b)) => match on_submit(a, b, window, cx) {
@@ -195,7 +179,6 @@ pub fn open_password_prompt(
             PasswordPromptMode::NewFile => "Create",
             PasswordPromptMode::Unlock if show => "Change",
             PasswordPromptMode::Unlock => "Unlock",
-            PasswordPromptMode::ChangePassword => "Change",
         };
 
         let mut content = v_flex().w_full().gap_3();
@@ -273,21 +256,6 @@ pub fn open_password_prompt(
                             }),
                     );
                 }
-            }
-            PasswordPromptMode::ChangePassword => {
-                content = content
-                    .child(
-                        v_flex()
-                            .gap_1()
-                            .child(field_label("New Password", cx))
-                            .child(Input::new(&new_pw1).w_full().mask_toggle()),
-                    )
-                    .child(
-                        v_flex()
-                            .gap_1()
-                            .child(field_label("Confirm New Password", cx))
-                            .child(Input::new(&new_pw2).w_full().mask_toggle()),
-                    );
             }
         }
 

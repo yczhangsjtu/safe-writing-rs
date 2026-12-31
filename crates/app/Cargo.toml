@@ -18,10 +18,8 @@ gpui-kit = { workspace = true }
 gpui-kit-markdown-editor = { path = "../../vendor/gpui-kit-markdown-editor" }
 safe-writing-core = { path = "../core" }
 image = "0.25"
-serde_json = "1"
 toml = "0.8"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
-tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }

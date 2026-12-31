@@ -2,10 +2,6 @@ use homedir::my_home;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-fn default_llamacpp_url() -> String {
-    "http://localhost:8080".to_string()
-}
-
 fn default_font_size() -> f32 {
     24.0
 }
@@ -22,25 +18,17 @@ fn default_passage_list_width() -> f32 {
     160.0
 }
 
-fn default_copilot_width() -> f32 {
-    320.0
-}
-
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Config {
     #[serde(default = "default_font_size")]
     pub font_size: f32,
     pub data_dir: String,
-    #[serde(default = "default_llamacpp_url")]
-    pub llamacpp_url: String,
     #[serde(default = "default_theme")]
     pub theme: String,
     #[serde(default = "default_sidebar_width")]
     pub sidebar_width: f32,
     #[serde(default = "default_passage_list_width")]
     pub passage_list_width: f32,
-    #[serde(default = "default_copilot_width")]
-    pub copilot_width: f32,
 }
 
 impl Default for Config {
@@ -50,11 +38,9 @@ impl Default for Config {
         Self {
             font_size: 24.0,
             data_dir,
-            llamacpp_url: "http://localhost:8080".to_string(),
             theme: "dark".to_string(),
             sidebar_width: 200.0,
             passage_list_width: 160.0,
-            copilot_width: 320.0,
         }
     }
 }
@@ -123,11 +109,9 @@ mod tests {
         let config = Config::default();
         assert_eq!(config.font_size, 24.0);
         assert!(!config.data_dir.is_empty());
-        assert_eq!(config.llamacpp_url, "http://localhost:8080");
         assert_eq!(config.theme, "dark");
         assert_eq!(config.sidebar_width, 200.0);
         assert_eq!(config.passage_list_width, 160.0);
-        assert_eq!(config.copilot_width, 320.0);
     }
 
     #[test]
@@ -140,11 +124,21 @@ mod tests {
 
     #[test]
     fn test_config_deserialization() {
-        let toml_str = "font_size = 18.0\ndata_dir = \"/test/path\"\nllamacpp_url = \"http://test\"\ntheme = \"light\"";
+        let toml_str = "font_size = 18.0\ndata_dir = \"/test/path\"\ntheme = \"light\"";
         let config: Config = toml::from_str(toml_str).unwrap();
         assert_eq!(config.font_size, 18.0);
         assert_eq!(config.data_dir, "/test/path");
-        assert_eq!(config.llamacpp_url, "http://test");
         assert_eq!(config.theme, "light");
+    }
+
+    #[test]
+    fn test_config_deserialization_ignores_legacy_keys() {
+        let toml_str = "font_size = 18.0\ndata_dir = \"/test/path\"\nllamacpp_url = \"http://localhost:8080\"\ncopilot_width = 420.0\ntheme = \"light\"";
+        let config: Config = toml::from_str(toml_str).unwrap();
+        assert_eq!(config.font_size, 18.0);
+        assert_eq!(config.data_dir, "/test/path");
+        assert_eq!(config.theme, "light");
+        assert_eq!(config.sidebar_width, 200.0);
+        assert_eq!(config.passage_list_width, 160.0);
     }
 }

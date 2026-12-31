@@ -153,7 +153,7 @@ fn welcome_create_unlock_lock_and_password_guard(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn passage_crud_switch_move_and_special_protection(cx: &mut TestAppContext) {
+fn passage_crud_switch_move_and_delete(cx: &mut TestAppContext) {
     init_test_app(cx);
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().to_path_buf();
@@ -215,26 +215,25 @@ fn passage_crud_switch_move_and_special_protection(cx: &mut TestAppContext) {
 
     vcx.update(|_, cx| {
         view.update(cx, |this, cx| {
-            let mut settings = this.core.read(cx).load_ai_settings().unwrap_or_default();
-            settings.background = "测试背景设定".to_string();
+            let idx = this.passage_index;
             this.core.update(cx, |core, _cx| {
-                core.save_ai_settings(settings).unwrap();
+                core.update_passage_title(idx, "改名后的第四章").unwrap();
             });
-            let passages = this.core.read(cx).get_passages().unwrap();
-            let ai_idx = passages.iter().position(|p| p.title == ".ai").unwrap();
-            this.delete_passage_now(ai_idx, cx);
-            let after = this.core.read(cx).get_passages().unwrap();
-            assert!(after.iter().any(|p| p.title == ".ai"));
+            this.pending_title_set = Some("改名后的第四章".to_string());
+            cx.notify();
         });
     });
+    draw(vcx);
+    assert_eq!(
+        vcx.update(|_, cx| view.read(cx).title_input.read(cx).value().to_string()),
+        "改名后的第四章"
+    );
 
     vcx.update(|_, cx| {
         view.update(cx, |this, cx| {
             this.switch_passage(0, cx).unwrap();
             this.delete_passage_now(0, cx);
-            let passages = this.core.read(cx).get_passages().unwrap();
-            let cur_title = &passages[this.passage_index].title;
-            assert_ne!(cur_title, ".ai");
+            assert!(this.passage_index < this.core.read(cx).get_passages().unwrap().len());
         });
     });
 }
@@ -325,29 +324,6 @@ fn link_dialog_and_gallery_events_insert_and_close_modals(cx: &mut TestAppContex
         "core synced with gallery insert"
     );
 
-    vcx.update(|_, cx| {
-        view.update(cx, |this, cx| this.open_ai_settings_view(cx));
-    });
-    draw(vcx);
-    assert!(vcx.update(|_, cx| {
-        let v = view.read(cx);
-        !v.gallery_visible
-            && v.core
-                .read(cx)
-                .get_passages()
-                .unwrap()
-                .get(v.passage_index)
-                .map(|p| p.title == ".ai")
-                .unwrap_or(false)
-            && v.ai_settings_view.is_some()
-    }));
-    vcx.update(|_, cx| {
-        view.update(cx, |this, cx| {
-            this.switch_passage(0, cx).unwrap();
-        });
-    });
-    draw(vcx);
-
     vcx.update(|window, cx| {
         view.update(cx, |this, cx| {
             this.apply_link_edit(LinkEditAction::Remove, window, cx);
@@ -356,7 +332,7 @@ fn link_dialog_and_gallery_events_insert_and_close_modals(cx: &mut TestAppContex
 }
 
 #[gpui::test]
-fn dirty_close_guard_theme_toggle_and_side_panels(cx: &mut TestAppContext) {
+fn dirty_close_guard_and_theme_toggle(cx: &mut TestAppContext) {
     init_test_app(cx);
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().to_path_buf();
@@ -409,18 +385,21 @@ fn dirty_close_guard_theme_toggle_and_side_panels(cx: &mut TestAppContext) {
         "dark"
     );
 
-    // Toggle right side panels and render frames without panic.
-    vcx.update(|_, cx| view.update(cx, |this, cx| this.toggle_copilot(cx)));
+    // Gallery inline view toggles on open and closes on passage switch.
+    vcx.update(|_, cx| {
+        view.update(cx, |this, cx| this.open_gallery_view(cx));
+    });
     draw(vcx);
-    vcx.update(|_, cx| view.update(cx, |this, cx| this.toggle_workspace(cx)));
+    assert!(
+        vcx.update(|_, cx| view.read(cx).gallery_visible && view.read(cx).gallery_view.is_some())
+    );
+    vcx.update(|_, cx| {
+        view.update(cx, |this, cx| {
+            let _ = this.switch_passage(0, cx);
+        });
+    });
     draw(vcx);
-    assert!(vcx.update(|_, cx| view.read(cx).show_workspace));
-    vcx.update(|_, cx| view.update(cx, |this, cx| this.toggle_session(cx)));
-    draw(vcx);
-    assert!(vcx.update(|_, cx| {
-        let v = view.read(cx);
-        v.show_session && !v.show_workspace
-    }));
+    assert!(!vcx.update(|_, cx| view.read(cx).gallery_visible));
 }
 
 #[gpui::test]

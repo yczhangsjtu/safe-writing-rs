@@ -1,7 +1,6 @@
 pub mod dialogs;
 pub mod images;
 pub mod panels;
-pub mod runtime;
 pub mod theme;
 
 #[cfg(test)]
@@ -40,7 +39,6 @@ use markdown_editor::{BlockEditor, BlockEditorEvent, BlockEditorState, Clipboard
 use safe_writing_core::{
     AppCore,
     config::{self, Config},
-    copilot::AI_PASSAGE_NAME,
     core::ConfigUpdate,
 };
 
@@ -50,27 +48,11 @@ use crate::{
         ImageCache, cache_png_image, distinct_sample_png, fallback_image, rebuild_image_cache,
         resolve_cached_image, sample_illustration_png, to_png_bytes,
     },
-    panels::{
-        ai_settings::{AiSettingsEvent, AiSettingsPanel},
-        copilot::CopilotPanel,
-        gallery::{GalleryEvent, GalleryPanel},
-        workspace::{SessionPanel, WorkspacePanel},
-    },
+    panels::gallery::{GalleryEvent, GalleryPanel},
 };
 
 const FONT_BYTES: &[u8] = include_bytes!("../assets/LXGWWenKaiGB-Regular.ttf");
-const SPECIAL_TITLES: [&str; 2] = [AI_PASSAGE_NAME, ".gallery"];
-
-actions!(
-    safe_writing,
-    [
-        SaveDocument,
-        LockOrCloseFile,
-        ToggleCopilot,
-        ToggleWorkspace,
-        ToggleSession,
-    ]
-);
+actions!(safe_writing, [SaveDocument, LockOrCloseFile,]);
 
 #[derive(Clone, Debug, Default)]
 pub struct LaunchOptions {
@@ -85,10 +67,6 @@ pub fn register_app_fonts(cx: &App) -> Result<(), String> {
     cx.text_system()
         .add_fonts(vec![Cow::Borrowed(FONT_BYTES)])
         .map_err(|e| format!("Failed to register bundled font: {e}"))
-}
-
-pub fn is_special_passage_title(title: &str) -> bool {
-    SPECIAL_TITLES.contains(&title)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -180,12 +158,10 @@ pub fn prepare_session(
         .map_err(|e| e.to_string())?;
 
     let passages = core.get_passages().map_err(|e| e.to_string())?;
-    let index = match passages
-        .iter()
-        .position(|p| !is_special_passage_title(&p.title))
-    {
-        Some(i) => i,
-        None => core.add_passage("第一章").map_err(|e| e.to_string())?,
+    let index = if passages.is_empty() {
+        core.add_passage("第一章").map_err(|e| e.to_string())?
+    } else {
+        0
     };
 
     if created_new && seed_demo {
@@ -221,17 +197,9 @@ pub struct SafeWritingView {
     current_passage_id: Option<usize>,
     pending_title_set: Option<String>,
     pub gallery_visible: bool,
-    pub show_copilot: bool,
-    pub show_workspace: bool,
-    pub show_session: bool,
     passage_menu_open: Option<usize>,
-    workspace_view: Option<Entity<WorkspacePanel>>,
-    session_view: Option<Entity<SessionPanel>>,
-    copilot_view: Option<Entity<CopilotPanel>>,
     pub gallery_view: Option<Entity<GalleryPanel>>,
     gallery_sub: Option<Subscription>,
-    pub ai_settings_view: Option<Entity<AiSettingsPanel>>,
-    ai_settings_sub: Option<Subscription>,
     resizable_state: Entity<ResizableState>,
     pub status: SharedString,
     pub status_is_error: bool,
@@ -265,12 +233,8 @@ impl SafeWritingView {
             let cur = core
                 .get_current_passage_index()
                 .ok()
-                .filter(|&i| i < passages.len() && !is_special_passage_title(&passages[i].title))
-                .or_else(|| {
-                    passages
-                        .iter()
-                        .position(|p| !is_special_passage_title(&p.title))
-                });
+                .filter(|&i| i < passages.len())
+                .or(Some(0));
             if let Some(idx) = cur {
                 initial_index = idx;
                 initial_source = passages[idx].content.clone();
@@ -315,17 +279,9 @@ impl SafeWritingView {
             current_passage_id: initial_passage_id,
             pending_title_set: None,
             gallery_visible: false,
-            show_copilot: false,
-            show_workspace: false,
-            show_session: false,
             passage_menu_open: None,
-            workspace_view: None,
-            session_view: None,
-            copilot_view: None,
             gallery_view: None,
             gallery_sub: None,
-            ai_settings_view: None,
-            ai_settings_sub: None,
             resizable_state: cx.new(|_| ResizableState::default()),
             status: SharedString::default(),
             status_is_error: false,
@@ -409,16 +365,6 @@ impl SafeWritingView {
             return;
         }
         let idx = self.passage_index;
-        let is_special = self
-            .core
-            .read(cx)
-            .get_passages()
-            .ok()
-            .and_then(|p| p.get(idx).map(|p| is_special_passage_title(&p.title)))
-            .unwrap_or(true);
-        if is_special {
-            return;
-        }
         self.core.update(cx, |core, _cx| {
             let _ = core.update_passage_title(idx, title);
         });
@@ -440,18 +386,6 @@ impl SafeWritingView {
 
     pub fn has_session(&self, cx: &App) -> bool {
         self.core.read(cx).current_session.is_some()
-    }
-
-    fn current_is_special(&self, cx: &App) -> bool {
-        self.core
-            .read(cx)
-            .get_passages()
-            .ok()
-            .and_then(|p| {
-                p.get(self.passage_index)
-                    .map(|p| is_special_passage_title(&p.title))
-            })
-            .unwrap_or(true)
     }
 
     fn on_core_observed(&mut self, core_ent: Entity<AppCore>, cx: &mut Context<Self>) {
@@ -497,24 +431,18 @@ impl SafeWritingView {
             self.passage_menu_open = None;
         }
 
-        if is_special_passage_title(&passages[idx].title) {
-            if !self.gallery_visible {
-                self.pending_title_set = Some(String::new());
-            }
-        } else {
-            self.pending_title_set = Some(passages[idx].title.clone());
-            let editor_md = self.editor.read(cx).source();
-            if (idx_changed || passages[idx].content != editor_md)
-                && !self.editor.read(cx).is_composing()
-            {
-                let next = passages[idx].content.clone();
-                self.editor.update(cx, |ed, cx| {
-                    if ed.is_readonly() {
-                        ed.set_readonly(false, cx);
-                    }
-                    let _ = ed.set_source(&next, cx);
-                });
-            }
+        self.pending_title_set = Some(passages[idx].title.clone());
+        let editor_md = self.editor.read(cx).source();
+        if (idx_changed || passages[idx].content != editor_md)
+            && !self.editor.read(cx).is_composing()
+        {
+            let next = passages[idx].content.clone();
+            self.editor.update(cx, |ed, cx| {
+                if ed.is_readonly() {
+                    ed.set_readonly(false, cx);
+                }
+                let _ = ed.set_source(&next, cx);
+            });
         }
 
         if current_img_count != self.known_image_count {
@@ -525,7 +453,7 @@ impl SafeWritingView {
     }
 
     fn sync_from_editor(&mut self, editor: &Entity<BlockEditorState>, cx: &mut Context<Self>) {
-        if !self.has_session(cx) || self.gallery_visible || self.current_is_special(cx) {
+        if !self.has_session(cx) || self.gallery_visible {
             return;
         }
         let markdown = editor.read(cx).source();
@@ -543,7 +471,7 @@ impl SafeWritingView {
         editor: &Entity<BlockEditorState>,
         cx: &mut Context<Self>,
     ) {
-        if !self.has_session(cx) || self.current_is_special(cx) {
+        if !self.has_session(cx) {
             editor.update(cx, |ed, cx| {
                 ed.apply_paste(request, item.text().map(|s| s.to_string()).as_deref(), cx)
             });
@@ -614,11 +542,7 @@ impl SafeWritingView {
         if !self.has_session(cx) {
             return Err("No file open".to_string());
         }
-        if self.current_is_special(cx) && !self.gallery_visible {
-            if let Some(ai) = &self.ai_settings_view {
-                ai.update(cx, |p, cx| p.save_now(cx))?;
-            }
-        } else if !self.gallery_visible {
+        if !self.gallery_visible {
             let markdown = self.editor.read(cx).source();
             let idx = self.passage_index;
             self.core.update(cx, |core, _cx| {
@@ -643,9 +567,6 @@ impl SafeWritingView {
     }
 
     pub fn lock_current_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(cp) = &self.copilot_view {
-            cp.update(cx, |p, cx| p.abort(cx));
-        }
         self.core.update(cx, |core, cx| {
             let _ = core.close_file();
             cx.notify();
@@ -659,17 +580,9 @@ impl SafeWritingView {
         self.current_passage_id = None;
         self.passage_index = 0;
         self.gallery_visible = false;
-        self.show_workspace = false;
-        self.show_session = false;
-        self.show_copilot = false;
         self.passage_menu_open = None;
-        self.workspace_view = None;
-        self.session_view = None;
-        self.copilot_view = None;
         self.gallery_view = None;
         self.gallery_sub = None;
-        self.ai_settings_view = None;
-        self.ai_settings_sub = None;
         self.status = SharedString::default();
         self.status_is_error = false;
         let _ = window;
@@ -717,29 +630,10 @@ impl SafeWritingView {
             }
             let _ = ed.set_source(&source, cx);
         });
-        self.pending_title_set = Some(if is_special_passage_title(&title) {
-            String::new()
-        } else {
-            title
-        });
+        self.pending_title_set = Some(title);
         self.scroll.set_offset(point(px(0.), px(0.)));
         cx.notify();
         Ok(())
-    }
-
-    pub fn next_passage(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
-        let regular = self.regular_passage_indices(cx);
-        if regular.is_empty() {
-            return self
-                .create_passage(&Self::timestamp_title(), cx)
-                .map(|_| ());
-        }
-        let next_idx = regular
-            .iter()
-            .position(|&i| i == self.passage_index)
-            .map(|pos| regular[(pos + 1) % regular.len()])
-            .unwrap_or(regular[0]);
-        self.switch_passage(next_idx, cx)
     }
 
     pub fn timestamp_title() -> String {
@@ -764,32 +658,13 @@ impl SafeWritingView {
     }
 
     fn regular_passage_indices(&self, cx: &App) -> Vec<usize> {
-        self.core
-            .read(cx)
-            .get_passages()
-            .map(|list| {
-                list.iter()
-                    .enumerate()
-                    .filter(|(_, p)| !is_special_passage_title(&p.title))
-                    .map(|(i, _)| i)
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
-
-    pub fn open_ai_settings_view(&mut self, cx: &mut Context<Self>) {
-        self.gallery_visible = false;
-        self.passage_menu_open = None;
-        let ai_idx = self
+        let len = self
             .core
             .read(cx)
             .get_passages()
-            .ok()
-            .and_then(|p| p.iter().position(|pass| pass.title == AI_PASSAGE_NAME));
-        if let Some(idx) = ai_idx {
-            let _ = self.load_passage_from_core(idx, cx);
-        }
-        cx.notify();
+            .map(|p| p.len())
+            .unwrap_or(0);
+        (0..len).collect()
     }
 
     pub fn open_gallery_view(&mut self, cx: &mut Context<Self>) {
@@ -831,7 +706,7 @@ impl SafeWritingView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.has_session(cx) || self.current_is_special(cx) {
+        if !self.has_session(cx) {
             return;
         }
         let text = markdown.to_string();
@@ -848,7 +723,7 @@ impl SafeWritingView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.has_session(cx) || self.gallery_visible || self.current_is_special(cx) {
+        if !self.has_session(cx) || self.gallery_visible {
             return;
         }
         let mut inserted = Vec::new();
@@ -895,20 +770,12 @@ impl SafeWritingView {
         self.known_image_count = self.image_cache.read().map(|m| m.len()).unwrap_or(0);
         self.files = self.core.read(cx).list_files().unwrap_or_default();
 
-        self.workspace_view = None;
-        self.session_view = None;
-        self.copilot_view = None;
         self.gallery_view = None;
         self.gallery_sub = None;
-        self.ai_settings_view = None;
-        self.ai_settings_sub = None;
         self.gallery_visible = false;
 
         let passages = self.core.read(cx).get_passages().unwrap_or_default();
-        let idx = passages
-            .iter()
-            .position(|p| !is_special_passage_title(&p.title))
-            .unwrap_or(0);
+        let idx = 0;
         if passages.is_empty() {
             self.create_passage("New Passage", cx)?;
         } else {
@@ -1128,9 +995,6 @@ impl SafeWritingView {
             .ok()
             .and_then(|p| p.get(index).map(|p| p.title.clone()))
             .unwrap_or_default();
-        if is_special_passage_title(&title) {
-            return;
-        }
         let weak = cx.entity().downgrade();
         dialogs::open_confirm(
             window,
@@ -1156,12 +1020,7 @@ impl SafeWritingView {
         if let Ok(()) = res {
             self.passage_menu_open = None;
             let passages = self.core.read(cx).get_passages().unwrap_or_default();
-            let fresh_regular: Vec<usize> = passages
-                .iter()
-                .enumerate()
-                .filter(|(_, p)| !is_special_passage_title(&p.title))
-                .map(|(i, _)| i)
-                .collect();
+            let fresh_regular: Vec<usize> = passages.iter().enumerate().map(|(i, _)| i).collect();
             if fresh_regular.is_empty() {
                 let _ = self.create_passage(&Self::timestamp_title(), cx);
             } else {
@@ -1245,7 +1104,7 @@ impl SafeWritingView {
             "dark"
         };
         let res = self.core.update(cx, |core, _cx| {
-            core.update_config_fields(None, Some(next.to_string()), None, None, None, None, None)
+            core.update_config_fields(None, Some(next.to_string()), None, None, None)
                 .map_err(|e| e.to_string())
         });
         if res.is_ok() {
@@ -1288,61 +1147,6 @@ impl SafeWritingView {
         });
     }
 
-    fn toggle_copilot(&mut self, cx: &mut Context<Self>) {
-        self.show_copilot = !self.show_copilot;
-        cx.notify();
-    }
-
-    fn toggle_workspace(&mut self, cx: &mut Context<Self>) {
-        self.show_workspace = !self.show_workspace;
-        if self.show_workspace {
-            self.show_session = false;
-        }
-        cx.notify();
-    }
-
-    fn toggle_session(&mut self, cx: &mut Context<Self>) {
-        self.show_session = !self.show_session;
-        if self.show_session {
-            self.show_workspace = false;
-        }
-        cx.notify();
-    }
-
-    fn ensure_workspace_view(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Entity<WorkspacePanel> {
-        if self.workspace_view.is_none() {
-            self.workspace_view =
-                Some(cx.new(|cx| WorkspacePanel::new(self.core.clone(), window, cx)));
-        }
-        self.workspace_view.clone().unwrap()
-    }
-
-    fn ensure_session_view(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Entity<SessionPanel> {
-        if self.session_view.is_none() {
-            self.session_view = Some(cx.new(|cx| SessionPanel::new(self.core.clone(), window, cx)));
-        }
-        self.session_view.clone().unwrap()
-    }
-
-    fn ensure_copilot_view(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Entity<CopilotPanel> {
-        if self.copilot_view.is_none() {
-            self.copilot_view = Some(cx.new(|cx| CopilotPanel::new(self.core.clone(), window, cx)));
-        }
-        self.copilot_view.clone().unwrap()
-    }
-
     fn ensure_gallery_view(
         &mut self,
         window: &mut Window,
@@ -1361,7 +1165,7 @@ impl SafeWritingView {
                         this.editor.update(cx, |ed, cx| {
                             ed.paste(ClipboardItem::new_string(md), false, cx);
                         });
-                        if this.has_session(cx) && !this.current_is_special(cx) {
+                        if this.has_session(cx) {
                             let src = this.editor.read(cx).source();
                             let idx = this.passage_index;
                             this.core.update(cx, |core, _cx| {
@@ -1392,43 +1196,6 @@ impl SafeWritingView {
             self.gallery_view = Some(view);
         }
         self.gallery_view.clone().unwrap()
-    }
-
-    fn ensure_ai_settings_view(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Entity<AiSettingsPanel> {
-        if self.ai_settings_view.is_none() {
-            let view = cx.new(|cx| AiSettingsPanel::new(self.core.clone(), window, cx));
-            let sub = cx.subscribe_in(
-                &view,
-                window,
-                |this, _, event: &AiSettingsEvent, _window, cx| match event {
-                    AiSettingsEvent::Saved(msg) => {
-                        this.status = msg.clone().into();
-                        this.status_is_error = false;
-                        let s = this.editor.read(cx).source();
-                        this.editor.update(cx, |ed, cx| {
-                            let _ = ed.set_source(&s, cx);
-                        });
-                        cx.notify();
-                    }
-                    AiSettingsEvent::Close => {
-                        let regular = this.regular_passage_indices(cx);
-                        if let Some(&first) = regular.first() {
-                            let _ = this.switch_passage(first, cx);
-                        } else {
-                            this.gallery_visible = true;
-                            cx.notify();
-                        }
-                    }
-                },
-            );
-            self.ai_settings_sub = Some(sub);
-            self.ai_settings_view = Some(view);
-        }
-        self.ai_settings_view.clone().unwrap()
     }
 
     fn icon_button(
@@ -1524,22 +1291,18 @@ impl Render for SafeWritingView {
                     let sizes = state_ent.read(cx).sizes().clone();
                     let w0 = sizes.first().map(|p| p.as_f32()).unwrap_or(0.0);
                     let w1 = sizes.get(1).map(|p| p.as_f32()).unwrap_or(0.0);
-                    let w4 = sizes.get(4).map(|p| p.as_f32()).unwrap_or(0.0);
                     if let Some(core_ent) = core_weak.upgrade() {
                         let cur_cfg = core_ent.read(cx).get_config();
                         let changed = (w0 > 0.0 && (cur_cfg.sidebar_width - w0).abs() >= 1.0)
-                            || (w1 > 0.0 && (cur_cfg.passage_list_width - w1).abs() >= 1.0)
-                            || (w4 > 0.0 && (cur_cfg.copilot_width - w4).abs() >= 1.0);
+                            || (w1 > 0.0 && (cur_cfg.passage_list_width - w1).abs() >= 1.0);
                         if changed {
                             core_ent.update(cx, |core, _| {
                                 let _ = core.update_config_fields(
                                     None,
                                     None,
                                     None,
-                                    None,
                                     (w0 > 0.0).then_some(w0),
                                     (w1 > 0.0).then_some(w1),
-                                    (w4 > 0.0).then_some(w4),
                                 );
                             });
                         }
@@ -1556,7 +1319,7 @@ impl Render for SafeWritingView {
                 .child(self.render_sidebar_card(&weak, &pal, &current_file, dirty, cx)),
         );
 
-        // Panel 1: PassageList (inside editor-container in Tauri; flat panel here keeps widths draggable)
+        // Panel 1: PassageList
         main_row = main_row.child(
             resizable_panel()
                 .visible(session_open)
@@ -1566,7 +1329,7 @@ impl Render for SafeWritingView {
                 .child(self.render_passage_list_card(&weak, &pal, cx)),
         );
 
-        // Panel 2: Center editor-area (or Workspace/Session side panel layout)
+        // Panel 2: Center editor-area
         main_row = main_row.child(resizable_panel().size(px(480.)).child(if session_open {
             self.render_center_editor(
                 &weak,
@@ -1590,53 +1353,6 @@ impl Render for SafeWritingView {
                 .child("Select a file to begin")
                 .into_any_element()
         }));
-
-        // Panel 3: Workspace / Session side panel (inside editor-container in Tauri, 400px card)
-        let side_panel_active = show_side_panel(self.show_workspace, self.show_session);
-        let side_view: Option<gpui::AnyElement> = if self.show_workspace {
-            Some(self.ensure_workspace_view(window, cx).into_any_element())
-        } else if self.show_session {
-            Some(self.ensure_session_view(window, cx).into_any_element())
-        } else {
-            None
-        };
-        main_row = main_row.child(
-            resizable_panel()
-                .visible(side_panel_active && session_open)
-                .size(px(400.))
-                .size_range(px(300.0)..px(500.0))
-                .fixed()
-                .child(
-                    div()
-                        .size_full()
-                        .rounded(px(12.))
-                        .bg(pal.bg_card)
-                        .overflow_hidden()
-                        .when_some(side_view, |d, v| d.child(v)),
-                ),
-        );
-
-        // Panel 4: Far-right Copilot panel (App.svelte CopilotPanel)
-        let cp_view = if self.show_copilot && session_open {
-            Some(self.ensure_copilot_view(window, cx).into_any_element())
-        } else {
-            None
-        };
-        main_row = main_row.child(
-            resizable_panel()
-                .visible(self.show_copilot && session_open)
-                .size(px(config.copilot_width.clamp(280.0, 520.0)))
-                .size_range(px(280.0)..px(520.0))
-                .fixed()
-                .child(
-                    div()
-                        .size_full()
-                        .rounded(px(12.))
-                        .bg(pal.bg_card)
-                        .overflow_hidden()
-                        .when_some(cp_view, |d, v| d.child(v)),
-                ),
-        );
 
         let root = div()
             .id("safe-writing-root")
@@ -1664,30 +1380,6 @@ impl Render for SafeWritingView {
                 move |_: &LockOrCloseFile, window, cx| {
                     if let Some(view) = weak.upgrade() {
                         view.update(cx, |this, cx| this.lock_shortcut(window, cx));
-                    }
-                }
-            })
-            .on_action({
-                let weak = weak.clone();
-                move |_: &ToggleCopilot, _window, cx| {
-                    if let Some(view) = weak.upgrade() {
-                        view.update(cx, |this, cx| this.toggle_copilot(cx));
-                    }
-                }
-            })
-            .on_action({
-                let weak = weak.clone();
-                move |_: &ToggleWorkspace, _window, cx| {
-                    if let Some(view) = weak.upgrade() {
-                        view.update(cx, |this, cx| this.toggle_workspace(cx));
-                    }
-                }
-            })
-            .on_action({
-                let weak = weak.clone();
-                move |_: &ToggleSession, _window, cx| {
-                    if let Some(view) = weak.upgrade() {
-                        view.update(cx, |this, cx| this.toggle_session(cx));
                     }
                 }
             })
@@ -1736,10 +1428,6 @@ impl Render for SafeWritingView {
 
         window_border().child(root)
     }
-}
-
-fn show_side_panel(a: bool, b: bool) -> bool {
-    a || b
 }
 
 impl SafeWritingView {
@@ -1937,8 +1625,7 @@ impl SafeWritingView {
         let passages = self.core.read(cx).get_passages().unwrap_or_default();
         let num_images = self.core.read(cx).images().map(|i| i.len()).unwrap_or(0);
         let dirty = self.is_dirty(cx);
-        let ai_idx = passages.iter().position(|p| p.title == AI_PASSAGE_NAME);
-        let has_regular = passages.iter().any(|p| !is_special_passage_title(&p.title));
+        let has_regular = !passages.is_empty();
         let num_passages = passages.len();
 
         let mut list = div()
@@ -1954,9 +1641,6 @@ impl SafeWritingView {
             .gap(px(2.));
 
         for (idx, p) in passages.iter().enumerate() {
-            if is_special_passage_title(&p.title) {
-                continue;
-            }
             let is_cur = idx == self.passage_index && !self.gallery_visible;
             let menu_open = self.passage_menu_open == Some(idx);
             let w_select = weak.clone();
@@ -1983,11 +1667,11 @@ impl SafeWritingView {
                 .when(!is_cur, |d| d.hover(move |s| s.bg(pal.hover_bg)))
                 .child(
                     div()
+                        .id(format!("passage-title-{idx}"))
                         .flex_1()
                         .min_w_0()
                         .text_size(px(15.))
                         .text_color(if is_cur { pal.accent } else { pal.text_primary })
-                        .id(format!("passage-title-{idx}"))
                         .child(title_text)
                         .on_click(move |_ev, _window, cx| {
                             if let Some(view) = w_select.upgrade() {
@@ -2061,8 +1745,7 @@ impl SafeWritingView {
                 );
             }
 
-            let weak_drop = weak.clone();
-            let weak_drag_drop = weak_drop.clone();
+            let weak_drag_drop = weak.clone();
             row = row
                 .on_drag(
                     PassageDragData {
@@ -2082,7 +1765,6 @@ impl SafeWritingView {
                         });
                     }
                 });
-            let _ = weak_drop;
             list = list.child(row);
         }
 
@@ -2122,7 +1804,6 @@ impl SafeWritingView {
         }
 
         let pal_c = *pal;
-        let is_ai_selected = ai_idx == Some(self.passage_index) && !self.gallery_visible;
         let gal_selected = self.gallery_visible;
 
         div()
@@ -2184,31 +1865,16 @@ impl SafeWritingView {
                     }),
             )
             .child(list)
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .px_2()
-                    .pb_2()
-                    .gap(px(2.))
-                    .child(div().h(px(1.)).bg(pal.border_faint).my_1())
-                    .child(system_row(
-                        "system-ai-settings",
-                        "bot",
-                        "AI Settings",
-                        is_ai_selected,
-                        &pal_c,
-                        {
-                            let w = weak.clone();
-                            move |_ev, _window, cx| {
-                                if let Some(view) = w.upgrade() {
-                                    view.update(cx, |this, cx| this.open_ai_settings_view(cx));
-                                }
-                            }
-                        },
-                    ))
-                    .when(num_images > 0, |d| {
-                        d.child(system_row(
+            .when(num_images > 0, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .px_2()
+                        .pb_2()
+                        .gap(px(2.))
+                        .child(div().h(px(1.)).bg(pal.border_faint).my_1())
+                        .child(system_row(
                             "system-gallery",
                             "image",
                             "Image Gallery",
@@ -2222,9 +1888,9 @@ impl SafeWritingView {
                                     }
                                 }
                             },
-                        ))
-                    }),
-            )
+                        )),
+                )
+            })
             .into_any_element()
     }
 
@@ -2251,23 +1917,7 @@ impl SafeWritingView {
                 .into_any_element();
         }
 
-        if self.current_is_special(cx) {
-            let ai = self.ensure_ai_settings_view(_window, cx);
-            return div()
-                .size_full()
-                .rounded(px(12.))
-                .bg(pal.bg_card)
-                .overflow_hidden()
-                .p_3()
-                .child(ai)
-                .into_any_element();
-        }
-
-        let is_copilot_on = self.show_copilot;
-        let is_ws_on = self.show_workspace;
-        let is_sess_on = self.show_session;
         let weak_drop = weak.clone();
-
         div()
             .size_full()
             .rounded(px(12.))
@@ -2299,79 +1949,15 @@ impl SafeWritingView {
                             .flex()
                             .flex_col()
                             .child(
-                                h_flex()
-                                    .w_full()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_3()
-                                    .mb_3()
-                                    .child(
-                                        div().flex_1().min_w_0().child(
-                                            Input::new(&self.title_input)
-                                                .appearance(false)
-                                                .bordered(false)
-                                                .w_full()
-                                                .h(px(42.))
-                                                .text_size(px(26.))
-                                                .text_color(pal.text_primary),
-                                        ),
-                                    )
-                                    .child(
-                                        h_flex()
-                                            .gap_1()
-                                            .flex_shrink_0()
-                                            .child(Self::icon_button(
-                                                "toggle-copilot-icon",
-                                                "sparkles",
-                                                "AI Copilot",
-                                                is_copilot_on,
-                                                pal,
-                                                {
-                                                    let w = weak.clone();
-                                                    move |_ev, _window, cx| {
-                                                        if let Some(view) = w.upgrade() {
-                                                            view.update(cx, |this, cx| {
-                                                                this.toggle_copilot(cx)
-                                                            });
-                                                        }
-                                                    }
-                                                },
-                                            ))
-                                            .child(Self::icon_button(
-                                                "toggle-workspace-icon",
-                                                "users",
-                                                "Workspace",
-                                                is_ws_on,
-                                                pal,
-                                                {
-                                                    let w = weak.clone();
-                                                    move |_ev, _window, cx| {
-                                                        if let Some(view) = w.upgrade() {
-                                                            view.update(cx, |this, cx| {
-                                                                this.toggle_workspace(cx)
-                                                            });
-                                                        }
-                                                    }
-                                                },
-                                            ))
-                                            .child(Self::icon_button(
-                                                "toggle-session-icon",
-                                                "rotate-ccw-clock",
-                                                "Session",
-                                                is_sess_on,
-                                                pal,
-                                                {
-                                                    let w = weak.clone();
-                                                    move |_ev, _window, cx| {
-                                                        if let Some(view) = w.upgrade() {
-                                                            view.update(cx, |this, cx| {
-                                                                this.toggle_session(cx)
-                                                            });
-                                                        }
-                                                    }
-                                                },
-                                            )),
-                                    ),
+                                div().w_full().mb_3().child(
+                                    Input::new(&self.title_input)
+                                        .appearance(false)
+                                        .bordered(false)
+                                        .w_full()
+                                        .h(px(42.))
+                                        .text_size(px(26.))
+                                        .text_color(pal.text_primary),
+                                ),
                             )
                             .child(
                                 div()
@@ -2509,8 +2095,6 @@ pub fn run(opts: LaunchOptions) -> bool {
             cx.bind_keys([
                 KeyBinding::new("ctrl-s", SaveDocument, Some("SafeWriting")),
                 KeyBinding::new("ctrl-l", LockOrCloseFile, Some("SafeWriting")),
-                KeyBinding::new("ctrl-alt-c", ToggleCopilot, Some("SafeWriting")),
-                KeyBinding::new("ctrl-alt-w", ToggleWorkspace, Some("SafeWriting")),
             ]);
 
             let mut options = TitleBar::window_options();

@@ -16,7 +16,6 @@ pub enum Error {
     NoFileOpen,
     OldPasswordIncorrect,
     IoError(String),
-    HttpError(String),
     Message(String),
 }
 
@@ -49,7 +48,6 @@ impl std::fmt::Display for Error {
             Error::NoFileOpen => write!(f, "No file is currently open"),
             Error::OldPasswordIncorrect => write!(f, "Old password is incorrect"),
             Error::IoError(s) => write!(f, "IO error: {}", s),
-            Error::HttpError(s) => write!(f, "HTTP error: {}", s),
             Error::Message(s) => write!(f, "{}", s),
         }
     }

@@ -2,9 +2,8 @@ use aes::cipher::{BlockDecryptMut, BlockEncryptMut, KeyIvInit, block_padding::Pk
 use hmac::{Hmac, Mac};
 use rand::{RngCore, SeedableRng, rngs::StdRng};
 
-use crate::agent::{Session, Workspace};
 use crate::{
-    data_structures::{IMAGE_SEP, Passage, PlainText, SESSION_SEP, WORKSPACE_SEP},
+    data_structures::{IMAGE_SEP, Passage, PlainText},
     encode::{base64_decode, base64_decode_to_bytes, base64_encode},
     error::Error,
 };
@@ -95,18 +94,11 @@ pub fn decrypt(password: &str, iv: &str, data: &str, mac: &str) -> Result<PlainT
         splitted_images
     };
 
-    // Parse workspace and session from plaintext
-    let (passages_text, workspace, session) = parse_workspace_session(&plaintext)?;
+    let passages_text = extract_passages_text(&plaintext);
 
     if passages_text.is_empty() {
-        return Ok(PlainText::new_with_workspace_session(
-            0,
-            vec![],
-            images,
-            workspace,
-            session,
-        ));
-    };
+        return Ok(PlainText::new(0, vec![], images));
+    }
 
     let plaintext_encodings: Vec<_> = passages_text.split("|").collect();
 
@@ -128,75 +120,17 @@ pub fn decrypt(password: &str, iv: &str, data: &str, mac: &str) -> Result<PlainT
         })
         .collect::<Result<Vec<_>, _>>()?;
 
-    Ok(PlainText::new_with_workspace_session(
-        passages.len(),
-        passages,
-        images,
-        workspace,
-        session,
-    ))
+    Ok(PlainText::new(passages.len(), passages, images))
 }
 
-/// Parse workspace and session from the plaintext string
-/// Returns (passages_text, workspace, session)
-fn parse_workspace_session(plaintext: &str) -> Result<(String, Workspace, Session), Error> {
-    // Find :FontSize=24 to determine the end
-    let font_size_idx = plaintext.find(":FontSize=24");
-
-    // Check if this is a new format file (has :WORKSPACE and :SESSION)
-    let workspace_idx = plaintext.find(WORKSPACE_SEP);
-    let session_idx = plaintext.find(SESSION_SEP);
-
-    // Determine the end of passages section
-    let passages_end = match (workspace_idx, session_idx) {
-        (Some(w), _) => w, // Workspace marker starts after passages
-        (_, Some(s)) => s, // Session marker (legacy: no workspace but has session)
-        _ => {
-            // Old format - no workspace or session
-            match font_size_idx {
-                Some(idx) => idx,
-                None => plaintext.len(),
-            }
+fn extract_passages_text(plaintext: &str) -> &str {
+    let mut end = plaintext.len();
+    for marker in [":WORKSPACE", ":SESSION", ":FontSize="] {
+        if let Some(idx) = plaintext.find(marker) {
+            end = end.min(idx);
         }
-    };
-
-    let passages_text = plaintext[..passages_end].to_string();
-
-    // Parse workspace if present
-    let workspace = if let Some(w_idx) = workspace_idx {
-        let workspace_start = w_idx + WORKSPACE_SEP.len();
-        let workspace_end = session_idx.unwrap_or_else(|| font_size_idx.unwrap_or(plaintext.len()));
-        if workspace_start < workspace_end {
-            let workspace_b64 = &plaintext[workspace_start..workspace_end];
-            // Try base64 decode first (new format), fall back to raw JSON (old format)
-            let workspace_json =
-                base64_decode(workspace_b64).unwrap_or_else(|_| workspace_b64.to_string());
-            Workspace::from_json(&workspace_json).unwrap_or_default()
-        } else {
-            Workspace::default()
-        }
-    } else {
-        Workspace::default()
-    };
-
-    // Parse session if present
-    let session = if let Some(s_idx) = session_idx {
-        let session_start = s_idx + SESSION_SEP.len();
-        let session_end = font_size_idx.unwrap_or(plaintext.len());
-        if session_start < session_end {
-            let session_b64 = &plaintext[session_start..session_end];
-            // Try base64 decode first (new format), fall back to raw JSON (old format)
-            let session_json =
-                base64_decode(session_b64).unwrap_or_else(|_| session_b64.to_string());
-            Session::from_json(&session_json).unwrap_or_default()
-        } else {
-            Session::default()
-        }
-    } else {
-        Session::default()
-    };
-
-    Ok((passages_text, workspace, session))
+    }
+    &plaintext[..end]
 }
 
 #[cfg(test)]
@@ -274,5 +208,62 @@ mod tests {
         let parts: Vec<_> = encrypted.split("\n").collect();
         let decrypted = decrypt(password, parts[0], parts[1], parts[2]).unwrap();
         assert!(decrypted.is_empty());
+    }
+
+    fn encrypt_raw_password_bytes(password: &str, raw: &[u8]) -> String {
+        use aes::cipher::{BlockEncryptMut, KeyIvInit, block_padding::Pkcs7};
+        let key = key_derive(password);
+        let mut iv = [0u8; 16];
+        iv[0] = 7;
+        let encrypted = cbc::Encryptor::<aes::Aes128>::new(&key.into(), &iv.into())
+            .encrypt_padded_vec_mut::<Pkcs7>(raw);
+        let mut mac = <Hmac<sha2::Sha256> as Mac>::new_from_slice(&key).unwrap();
+        mac.update(&encrypted);
+        format!(
+            "{}\n{}\n{}",
+            base64_encode(iv),
+            base64_encode(&encrypted),
+            base64_encode(mac.finalize().into_bytes())
+        )
+    }
+
+    #[test]
+    fn test_decrypt_legacy_shapes_with_images() {
+        let title = base64_encode(b"Legacy Title");
+        let body = base64_encode(b"Legacy Body");
+        let passages = format!("{}-{}", title, body);
+        let ws_b64 = base64_encode(b"{\"characters\":[{\"broken json\":");
+        let sess_b64 = base64_encode(b"[{\"id\":1,\"role\":\"user\"}]");
+
+        let shapes = vec![
+            format!(
+                "{}:WORKSPACE{}:SESSION{}:FontSize=24",
+                passages, ws_b64, sess_b64
+            ),
+            format!("{}:SESSION{}:FontSize=24", passages, sess_b64),
+            format!("{}:FontSize=24", passages),
+            passages.clone(),
+            ":WORKSPACE!!!not-base64:SESSION{also not json:FontSize=24".to_string(),
+        ];
+
+        for text in shapes {
+            let mut raw = text.as_bytes().to_vec();
+            raw.push(IMAGE_SEP);
+            raw.extend_from_slice(&1u32.to_le_bytes());
+            raw.extend_from_slice(&3u32.to_le_bytes());
+            raw.extend_from_slice(&[0x88, 0xff, 0x00]);
+
+            let enc = encrypt_raw_password_bytes("pw", &raw);
+            let pt = PlainText::decrypt("pw", &enc).unwrap();
+            assert_eq!(pt.num_images(), 1);
+            assert_eq!(pt.images()[0], vec![0x88, 0xff, 0x00]);
+            if text.starts_with(":WORKSPACE") {
+                assert!(pt.is_empty());
+            } else {
+                assert_eq!(pt.num_passages(), 1);
+                assert_eq!(pt.title_of_passage(0), Some("Legacy Title".to_string()));
+                assert_eq!(pt.content_of_passage(0), Some(&"Legacy Body".to_string()));
+            }
+        }
     }
 }

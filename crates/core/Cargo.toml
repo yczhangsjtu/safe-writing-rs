@@ -20,10 +20,6 @@ hmac = "0.12"
 rand = { version = "0.9", features = ["std_rng"] }
 homedir = "0.3"
 png = "0.17"
-reqwest = { version = "0.12", features = ["stream"] }
-tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
-futures-util = "0.3"
-uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
 tempfile = "3"
