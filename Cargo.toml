@@ -1,0 +1,32 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/app",
+    "crates/core",
+    "vendor/gpui-kit-markdown-editor",
+]
+exclude = [
+    "original-egui",
+]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+
+[workspace.dependencies]
+gpui = { version = "=0.3.0", default-features = false, features = ["font-kit", "wayland", "windows-manifest"] }
+gpui_platform = { version = "=0.3.0", default-features = false, features = ["wayland", "multithreaded"] }
+gpui-kit = { version = "=1.2.0", default-features = false, features = ["component", "assets", "web-threads"] }
+
+[profile.dev]
+debug = "limited"
+
+[profile.dev.package]
+gpui = { opt-level = 3 }
+gpui_platform = { opt-level = 3 }
+gpui_platform_linux = { opt-level = 3 }
+gpui_renderer_wgpu = { opt-level = 3 }
+taffy = { opt-level = 3 }
+wgpu = { opt-level = 3 }
+resvg = { opt-level = 3 }
+usvg = { opt-level = 3 }

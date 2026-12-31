@@ -1,0 +1,44 @@
+[package]
+name = "gpui-kit-markdown-editor"
+version = "0.7.0"
+edition = "2024"
+description = "A block-based WYSIWYG Markdown editor for GPUI, built on gpui-kit's editor host API."
+license = "Apache-2.0"
+repository = "https://github.com/wabzqem/gpui-kit-markdown-editor"
+readme = "README.md"
+
+[lib]
+name = "markdown_editor"
+path = "src/lib.rs"
+doctest = false
+
+[features]
+default = ["gpui-pre", "syntect"]
+# Historical feature name from gpui-kit: in gpui-kit 1.x it selects official `gpui` 0.3.0, not the `gpui-pre` package.
+gpui-pre = ["gpui-kit/gpui-pre"]
+syntect = ["gpui-kit/syntect"]
+tree-sitter = ["gpui-kit/tree-sitter", "gpui-kit/tree-sitter-languages"]
+gpui-fast = ["gpui-kit/gpui-fast"]
+x11 = ["gpui-kit/x11"]
+
+[dependencies]
+gpui-kit = { version = "=1.2.0", default-features = false, features = ["component", "assets", "web-threads"] }
+markdown = "1.0.0"
+unicode-segmentation = "1.12.0"
+
+[dev-dependencies]
+anyhow = "1"
+gpui-kit = { version = "=1.2.0", default-features = false, features = ["test-support"] }
+
+[[example]]
+name = "notes"
+path = "examples/notes.rs"
+
+[[example]]
+name = "story"
+path = "examples/story.rs"
+test = true
+
+[[example]]
+name = "toolbar"
+path = "examples/toolbar.rs"

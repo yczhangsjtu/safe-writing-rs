@@ -1,0 +1,29 @@
+[package]
+name = "safe-writing-core"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "safe_writing_core"
+path = "src/lib.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+pbkdf2 = "0.12"
+sha2 = "0.10"
+base64 = "0.22"
+cbc = { version = "0.1", features = ["alloc"] }
+aes = "0.8"
+hmac = "0.12"
+rand = { version = "0.9", features = ["std_rng"] }
+homedir = "0.3"
+png = "0.17"
+reqwest = { version = "0.12", features = ["stream"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+futures-util = "0.3"
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tempfile = "3"
