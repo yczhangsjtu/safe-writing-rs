@@ -132,9 +132,12 @@ void main() {
 
       // ---- Section A: create article via UI (auto-opens edit), save pw to real Keystore, edit auto-save ----
       await createViaUi('手机文章', '手机pw123', savePw: true);
-      await pumpUntilFound(tester, find.byKey(const Key('app-pin-input-field')));
-      await tester.enterText(find.byKey(const Key('app-pin-input-field')), '246810');
-      await tapSafe(tester, find.byKey(const Key('app-pin-submit-btn')));
+      await pumpUntilFound(tester, find.byKey(const Key('custom-pin-pad')));
+      for (final ch in '246810'.split('')) {
+        await tester.tap(find.byKey(ValueKey('pin-digit-$ch')));
+        await tester.pump(const Duration(milliseconds: 40));
+      }
+      await tapSafe(tester, find.byKey(const Key('pin-key-confirm')));
       await pumpUntilFound(tester, find.byKey(const Key('open-edit-mode-tile')));
       expect((await creds.readProtectedRecord('手机文章'))!.contains('手机pw123'), isFalse);
       expect(await app.credentials.hasSavedPassword('手机文章'), isTrue);

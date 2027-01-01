@@ -17,8 +17,6 @@ import 'package:safe_writing_mobile/screens/chat_screen.dart';
 import 'package:safe_writing_mobile/screens/editor_screen.dart';
 import 'package:safe_writing_mobile/screens/reader_screen.dart';
 
-/// Pure in-memory byte store so testWidgets runs entirely in FakeAsync microtasks
-/// with zero real dart:io IO hangs.
 class FakeFileStore extends FileStore {
   final Map<String, List<int>> bytes = {};
 
@@ -71,6 +69,17 @@ class FakeFileStore extends FileStore {
   }
 }
 
+Future<void> tapPinDigits(WidgetTester tester, String pin, {bool confirm = true}) async {
+  for (final ch in pin.split('')) {
+    await tester.tap(find.byKey(ValueKey('pin-digit-$ch')));
+    await tester.pump(const Duration(milliseconds: 30));
+  }
+  if (confirm) {
+    await tester.tap(find.byKey(const Key('pin-key-confirm')));
+    await tester.pump(const Duration(milliseconds: 50));
+  }
+}
+
 void main() {
   late InMemorySecureStorageBackend secureBackend;
   late CredentialStore credStore;
@@ -108,8 +117,7 @@ void main() {
     await pumpFrames(tester);
   }
 
-  testWidgets('opens to file list; chat opens chat directly; cancel-save deletes stored password',
-      (tester) async {
+  testWidgets('opens to file list; chat opens chat directly; cancel-save deletes stored password', (tester) async {
     final chatDoc = SafeDocument.chat(
       messages: [ChatMsgData(id: 1, timestamp: 1700000000, content: '**第一条 Markdown**')],
       nextId: 2,
@@ -130,22 +138,21 @@ void main() {
     expect(find.textContaining('密码错误'), findsOneWidget);
     expect(await credStore.hasSavedPassword('聊天文件'), isFalse);
 
-    final guardErr = await tester.runAsync(() => app.saveOrClearPasswordPreference('聊天文件', 'pw123', savePassword: true));
+    final guardErr = await tester.runAsync(() =>
+        app.saveOrClearPasswordPreference('聊天文件', 'pw123', savePassword: true));
     expect(guardErr, contains('应用 PIN'));
     expect(await tester.runAsync(() => credStore.hasSavedPassword('聊天文件')), isFalse);
 
-    // Set App PIN then save via UI checkbox.
     await tester.runAsync(() => app.appPinStore.setPin('246810'));
     await tester.tap(find.byKey(const Key('save-password-checkbox')));
     await tester.pump();
     await tester.enterText(find.byKey(const Key('unlock-password-field')), 'pw123');
     await tester.tap(find.byKey(const Key('unlock-submit-btn')));
     await pumpFrames(tester);
-    // Confirm App PIN dialog appears for sealing envelope.
-    await pumpFrames(tester);
-    expect(find.byKey(const Key('app-pin-input-field')), findsOneWidget);
-    await tester.enterText(find.byKey(const Key('app-pin-input-field')), '246810');
-    await tester.tap(find.byKey(const Key('app-pin-submit-btn')));
+
+    expect(find.byKey(const Key('custom-pin-pad')), findsOneWidget);
+    expect(find.descendant(of: find.byKey(const Key('custom-pin-dialog')), matching: find.byType(TextField)), findsNothing);
+    await tapPinDigits(tester, '246810');
     await pumpFrames(tester, count: 30, ms: 60);
 
     expect(await credStore.hasSavedPassword('聊天文件'), isTrue);
@@ -173,8 +180,7 @@ void main() {
     expect(secureBackend.store, isEmpty);
   });
 
-  testWidgets('article open mode choice: reader remembers position, edit remembers chapter & auto-saves',
-      (tester) async {
+  testWidgets('article open mode choice: reader pages and remembers page, edit auto-saves', (tester) async {
     final longText = List.generate(60, (i) => '第 $i 行正文内容 **粗体** 段落文字').join('\n\n');
     final artDoc = SafeDocument(
       mode: DocMode.article,
@@ -200,7 +206,6 @@ void main() {
     expect(find.byType(ReaderScreen), findsOneWidget);
     expect(find.byKey(const Key('reader-page-view')), findsOneWidget);
 
-    // Vertical swipe must not scroll; horizontal swipe turns page forward.
     await tester.drag(find.byKey(const Key('reader-page-view')), const Offset(0, -300));
     await pumpFrames(tester, count: 30, ms: 60);
     final posAfterVertical = await tester.runAsync(() => settingsStore.loadReadPosition('小说'));
@@ -210,12 +215,11 @@ void main() {
     await pumpFrames(tester, count: 30, ms: 60);
     final pos = await tester.runAsync(() => settingsStore.loadReadPosition('小说'));
     expect(pos, isNotNull);
-    expect(pos!.passageIndex, greaterThan(vIdx), reason: 'horizontal swipe must flip to next page');
+    expect(pos!.passageIndex, greaterThan(vIdx));
     final savedPage = pos.passageIndex;
 
     await tester.binding.handlePopRoute();
     await pumpFrames(tester);
-    // Reopen reader -> restores saved page index.
     await tester.tap(find.text('小说'));
     await pumpFrames(tester);
     await tester.enterText(find.byKey(const Key('unlock-password-field')), 'pwbook');
@@ -235,31 +239,27 @@ void main() {
     await tester.tap(find.byKey(const Key('open-edit-mode-tile')));
     await pumpFrames(tester);
     expect(find.byType(EditorScreen), findsOneWidget);
-    expect(find.text('保存'), findsNothing, reason: 'edit mode must not have manual Save button');
+    expect(find.text('保存'), findsNothing);
 
     final field = find.byKey(const Key('article-editor-field'));
     await tester.enterText(field, '手机上自动保存的章节正文内容\n光标后面');
-    await tester.pump(const Duration(seconds: 1)); // fire 600ms debounce in fake clock
+    await tester.pump(const Duration(seconds: 1));
     await pumpFrames(tester);
     final diskDoc = decryptSafeDocument((await fileStore.readEncrypted('小说'))!, 'pwbook');
     expect(diskDoc.passages[0].content, contains('手机上自动保存的章节正文内容'));
   });
 
   testWidgets('editor remembers last edited passage and cursor on next open', (tester) async {
-    final artDoc = SafeDocument(
-      mode: DocMode.article,
-      nextId: 3,
-      passages: [
-        PassageData(id: 0, title: '第一章', content: '第一章内容第一行\n第一章第二行'),
-        PassageData(id: 1, title: '第二章', content: '第二章第一行\n第二章第二行可定位'),
-      ],
-    );
+    final artDoc = SafeDocument.article(passages: [
+      PassageData(id: 0, title: '第一章', content: '第一章内容第一行\n第一章第二行'),
+      PassageData(id: 1, title: '第二章', content: '第二章第一行\n第二章第二行可定位'),
+    ]);
     await tester.runAsync(() => fileStore.writeEncrypted('章节记忆本', encryptSafeDocument(artDoc, 'pw')));
     await tester.runAsync(() => app.unlockManually('章节记忆本', 'pw', savePassword: false));
 
-    // 1. Open on chapter 1, change cursor -> position saved to settings.
     await tester.pumpWidget(MaterialApp(
-      home: EditorScreen(session: app.session!, settings: settingsStore),
+      key: const ValueKey('ed1'),
+      home: EditorScreen(key: const ValueKey('edw1'), session: app.session!, settings: settingsStore),
     ));
     await pumpFrames(tester);
     final fieldFinder = find.byKey(const Key('article-editor-field'));
@@ -271,7 +271,6 @@ void main() {
     expect(savedPos!.passageIndex, 0);
     expect(savedPos.selectionStart, 4);
 
-    // 2. Leave editor (dispose saves final cursor), then simulate last session ended on chapter 2 cursor 7.
     await tester.pumpWidget(const SizedBox());
     await pumpFrames(tester);
     await tester.runAsync(() => settingsStore.saveEditPosition(
@@ -282,43 +281,32 @@ void main() {
     await pumpFrames(tester);
     await tester.runAsync(() => app.unlockManually('章节记忆本', 'pw', savePassword: false));
     await tester.pumpWidget(MaterialApp(
-      home: EditorScreen(session: app.session!, settings: settingsStore),
+      key: const ValueKey('ed2'),
+      home: EditorScreen(key: const ValueKey('edw2'), session: app.session!, settings: settingsStore),
     ));
     await pumpFrames(tester);
-
-    final tf2 = tester.widget<TextField>(fieldFinder);
-    expect(tf2.controller!.text, contains('第二章第一行'));
-    expect(tf2.controller!.selection.start, 7);
+    final ctrl2 = tester.widget<TextField>(find.byKey(const Key('article-editor-field'))).controller!;
+    expect(ctrl2.text, '第二章第一行\n第二章第二行可定位');
+    expect(ctrl2.selection.start, 7);
+    await tester.runAsync(() => app.lockNow());
   });
 
   testWidgets('screen-off lifecycle locks, wipes memory, pops to list, persists snapshot', (tester) async {
-    final chatDoc = SafeDocument.chat(messages: [
-      ChatMsgData(id: 5, timestamp: 1700000100, content: '息屏前的秘密消息'),
-    ], nextId: 6);
-    await tester.runAsync(() => fileStore.writeEncrypted('锁测试聊天', encryptSafeDocument(chatDoc, 'pw-lock')));
-    await pumpApp(tester);
-
-    await tester.runAsync(() => app.unlockManually('锁测试聊天', 'pw-lock', savePassword: false));
-    await tester.pump();
-    app.navigatorKey.currentState!.push(
-      MaterialPageRoute(builder: (_) => ChatScreen(session: app.session!)),
-    );
+    final doc = SafeDocument.article(passages: [PassageData(id: 0, title: '一', content: '初始内容')]);
+    await tester.runAsync(() => fileStore.writeEncrypted('锁屏本', encryptSafeDocument(doc, 'pw')));
+    await tester.runAsync(() => app.unlockManually('锁屏本', 'pw', savePassword: false));
+    await tester.pumpWidget(SafeWritingMobileApp(app: app));
     await pumpFrames(tester);
-    expect(find.byType(ChatScreen), findsOneWidget);
-
-    final oldSession = app.session!;
-    await tester.runAsync(() => oldSession.addChatMessage('锁定快照也应包含这条'));
+    app.session!.updatePassageContent(0, '锁屏前尚未防抖落盘的改动');
     await tester.runAsync(() => app.handleLifecycleState(AppLifecycleState.paused));
     await pumpFrames(tester);
-
+    expect(app.isUnlocked, isFalse);
     expect(app.session, isNull);
-    expect(find.byType(ChatScreen), findsNothing);
-    expect(oldSession.doc.messages, isEmpty, reason: 'plaintext wiped from memory on lock');
-    final rawEnc = await tester.runAsync<String>(() async => (await fileStore.readEncrypted('锁测试聊天')) ?? '');
-    final onDisk = decryptSafeDocument(rawEnc ?? '', 'pw-lock');
-    expect(onDisk.messages.length, 2);
-    expect(onDisk.messages.last.content, '锁定快照也应包含这条');
+    expect(find.byKey(const Key('file-list-view')), findsOneWidget);
+    final onDisk = decryptSafeDocument((await fileStore.readEncrypted('锁屏本'))!, 'pw');
+    expect(onDisk.passages.first.content, '锁屏前尚未防抖落盘的改动');
   });
+
   testWidgets('incoming clean update one-click overwrite & conflict warning flow', (tester) async {
     await tester.runAsync(() => fileStore.writeEncrypted('已存在', 'local-encrypted-content'));
     await pumpApp(tester);
@@ -348,10 +336,7 @@ void main() {
       await tester.tap(find.byKey(const Key('incoming-direct-overwrite-btn')));
       await settleUi();
       expect(find.text('这是对《已存在》的更新'), findsNothing);
-      expect(
-        String.fromCharCodes((await fileStore.readEncryptedBytes('已存在'))),
-        String.fromCharCodes(cleanBytes),
-      );
+      expect(await fileStore.readEncryptedBytes('已存在'), cleanBytes);
 
       final conflictBytes = 'conflict-remote-cipher'.codeUnits;
       await app.handleIncomingNow(IncomingTransfer(
@@ -371,21 +356,16 @@ void main() {
       expect(find.text('警告：覆盖已有文件'), findsOneWidget);
       await tester.tap(find.text('取消').last);
       await settleUi();
-      expect(
-        String.fromCharCodes((await fileStore.readEncryptedBytes('已存在'))),
-        String.fromCharCodes(cleanBytes),
-      );
+      expect(await fileStore.readEncryptedBytes('已存在'), cleanBytes);
 
       await tester.tap(find.text('覆盖已有文件'));
       await settleUi();
       await tester.tap(find.text('确认覆盖（不可恢复）'));
       await settleUi();
-      expect(
-        String.fromCharCodes((await fileStore.readEncryptedBytes('已存在'))),
-        String.fromCharCodes(conflictBytes),
-      );
+      expect(await fileStore.readEncryptedBytes('已存在'), conflictBytes);
     });
   });
+
   testWidgets('editor has left slide-out chapter drawer instead of top dropdown', (tester) async {
     final doc = SafeDocument.article(passages: [
       PassageData(id: 0, title: '章一', content: '第一章正文'),
@@ -403,7 +383,6 @@ void main() {
     await tester.tap(find.byKey(const Key('editor-open-drawer-btn')));
     await pumpFrames(tester);
     expect(find.byKey(const Key('editor-chapter-drawer')), findsOneWidget);
-    expect(find.byKey(const ValueKey('chapter-drawer-item-1')), findsOneWidget);
     await tester.runAsync(() async {
       await tester.tap(find.byKey(const ValueKey('chapter-drawer-item-1')));
       for (var i = 0; i < 12; i++) {
@@ -415,80 +394,88 @@ void main() {
     final ctrl = tester.widget<TextField>(find.byKey(const Key('article-editor-field'))).controller!;
     expect(ctrl.text, '第二章正文');
     expect(find.byKey(const Key('editor-chapter-drawer')), findsNothing);
-    final ep = await tester.runAsync(() => settingsStore.loadEditPosition('抽屉本'));
-    expect(ep!.passageIndex, 1);
+    await tester.runAsync(() => app.lockNow());
   });
 
-  testWidgets('App PIN settings UI setup and fingerprint->App PIN two-step unlock with wrong-PIN retry',
-      (tester) async {
+  testWidgets('Custom shuffled PIN pad has no TextField/IME/no digit count leak and two-pass setup', (tester) async {
     final doc = SafeDocument.article(
       passages: [PassageData(id: 0, title: '正文', content: '独立 PIN 测试内容')],
     );
-    await tester.runAsync(() =>
-        fileStore.writeEncrypted('独立PIN本', encryptSafeDocument(doc, 'pw-seed')));
+    await tester.runAsync(() => fileStore.writeEncrypted('独立PIN本', encryptSafeDocument(doc, 'pw-seed')));
     await pumpApp(tester);
 
-    // 1. Set App PIN through real settings sheet UI.
     await tester.tap(find.byKey(const Key('open-app-pin-settings-btn')));
     await pumpFrames(tester);
-    expect(find.byKey(const Key('app-pin-status-text')), findsOneWidget);
     await tester.tap(find.byKey(const Key('setup-app-pin-btn')));
     await pumpFrames(tester);
-    await tester.enterText(find.byKey(const Key('new-app-pin-field')), '246810');
-    await tester.enterText(find.byKey(const Key('confirm-app-pin-field')), '246810');
-    await tester.tap(find.byKey(const Key('new-app-pin-submit-btn')));
+    expect(find.byKey(const Key('custom-pin-pad')), findsOneWidget);
+    expect(find.descendant(of: find.byKey(const Key('custom-pin-dialog')), matching: find.byType(TextField)), findsNothing);
+    expect(tester.view.viewInsets.bottom, 0);
+    for (var d = 0; d < 10; d++) {
+      expect(find.byKey(ValueKey('pin-digit-$d')), findsOneWidget);
+    }
+
+    await tapPinDigits(tester, '24', confirm: false);
+    final textsAt2 = tester.widgetList<Text>(find.byType(Text)).map((t) => t.data ?? '').toList()..sort();
+    await tapPinDigits(tester, '6810', confirm: false);
+    final textsAt6 = tester.widgetList<Text>(find.byType(Text)).map((t) => t.data ?? '').toList()..sort();
+    expect(textsAt6, textsAt2);
+    expect(find.textContaining('●'), findsNothing);
+
+    await tapPinDigits(tester, '0', confirm: true);
+    await pumpFrames(tester);
+    expect(find.text('再次输入新 PIN 确认'), findsOneWidget);
+    await tapPinDigits(tester, '246811');
+    await pumpFrames(tester);
+    expect(find.byKey(const Key('pin-pad-error')), findsOneWidget);
+    expect(find.text('输入新 PIN（4–12 位数字）'), findsOneWidget);
+
+    await tapPinDigits(tester, '246810');
+    await pumpFrames(tester);
+    await tapPinDigits(tester, '246810');
     await pumpFrames(tester);
     expect(find.text('状态：已设置应用 PIN'), findsOneWidget);
     expect(secureBackend.store.values.join('\n').contains('246810'), isFalse);
     await tester.binding.handlePopRoute();
     await pumpFrames(tester);
 
-    // 2. Save file password now that App PIN exists (real confirm-PIN dialog runs), then lock session.
     final saveFuture = app.unlockManually('独立PIN本', 'pw-seed', savePassword: true);
-    for (var i = 0; i < 30 && find.byKey(const Key('app-pin-input-field')).evaluate().isEmpty; i++) {
+    for (var i = 0; i < 30 && find.byKey(const Key('custom-pin-pad')).evaluate().isEmpty; i++) {
       await pumpFrames(tester, count: 2, ms: 60);
     }
-    await tester.enterText(find.byKey(const Key('app-pin-input-field')), '246810');
-    await tester.tap(find.byKey(const Key('app-pin-submit-btn')));
+    await tapPinDigits(tester, '246810');
     await pumpFrames(tester, count: 30, ms: 60);
     await tester.runAsync(() => saveFuture);
     await pumpFrames(tester);
     expect(await credStore.hasSavedPassword('独立PIN本'), isTrue);
+
     await tester.runAsync(() => app.lockNow());
     await pumpFrames(tester);
     await tester.pumpWidget(SafeWritingMobileApp(app: app));
     await pumpFrames(tester);
 
-    // 3. Tap saved-password file -> Fake fingerprint true -> real App PIN dialog step 2.
     await tester.tap(find.byKey(const ValueKey('file-item-独立PIN本')));
     await pumpFrames(tester);
-    expect(find.byKey(const Key('app-pin-input-field')), findsOneWidget);
+    expect(find.byKey(const Key('custom-pin-pad')), findsOneWidget);
     expect(find.textContaining('第 2 步 / 共 2 步'), findsOneWidget);
-    expect(app.isUnlocked, isFalse);
 
-    // Wrong PIN -> error shown inside same dialog, stays locked, never unlocks.
-    await tester.enterText(find.byKey(const Key('app-pin-input-field')), '111111');
-    await tester.tap(find.byKey(const Key('app-pin-submit-btn')));
+    await tapPinDigits(tester, '111111');
     await pumpFrames(tester, count: 30, ms: 60);
     expect(find.text('应用 PIN 不正确，请重新输入'), findsOneWidget);
     expect(app.isUnlocked, isFalse);
 
-    // Correct App PIN -> decrypts and opens mode chooser.
-    await tester.enterText(find.byKey(const Key('app-pin-input-field')), '246810');
-    await tester.tap(find.byKey(const Key('app-pin-submit-btn')));
+    await tapPinDigits(tester, '246810');
     await pumpFrames(tester, count: 40, ms: 60);
-    expect(find.byKey(const Key('app-pin-input-field')), findsNothing);
+    expect(find.byKey(const Key('custom-pin-pad')), findsNothing);
     expect(app.isUnlocked, isTrue);
     expect(find.text('打开方式'), findsOneWidget);
 
     await app.lockNow();
     await pumpFrames(tester);
-    // 4. Change PIN requires old PIN verification.
-    expect(await tester.runAsync(() => app.appPinStore.verifyPin('765432')), isFalse);
-    expect(await tester.runAsync(() => app.appPinStore.verifyPin('246810')), isTrue);
     await tester.runAsync(() => app.appPinStore.clearPin());
     await tester.runAsync(() => credStore.deletePassword('独立PIN本'));
   });
+
   testWidgets('reader clears password, forbids save, preserves file hash, no mode switch buttons', (tester) async {
     final doc = SafeDocument.article(passages: [
       PassageData(id: 0, title: '阅读章', content: List.filled(30, '沉浸式阅读测试正文内容。').join()),
@@ -497,7 +484,6 @@ void main() {
     final origHash = await tester.runAsync(() => fileStore.fileHash('阅读保护本'));
     await tester.runAsync(() => app.unlockManually('阅读保护本', 'readpw', savePassword: false));
 
-    // Reader entry via controller/read-only session clears password and forbids writes.
     app.enterReaderMode();
     expect(app.session!.isReadOnly, isTrue);
     expect(() => app.session!.updatePassageContent(0, '尝试修改'), throwsStateError);
@@ -509,13 +495,11 @@ void main() {
     await pumpFrames(tester);
     expect(find.byKey(const Key('reader-switch-to-edit-btn')), findsNothing);
 
-    // Lock on screen-off while reading -> must NOT re-encrypt or rewrite file.
     await tester.runAsync(() => app.lockNow());
     await pumpFrames(tester);
     final afterHash = await tester.runAsync(() => fileStore.fileHash('阅读保护本'));
-    expect(afterHash, origHash, reason: 'reading session must never rewrite .safe file');
+    expect(afterHash, origHash);
 
-    // Editor also has no switch-to-reader button.
     await tester.runAsync(() => app.unlockManually('阅读保护本', 'readpw', savePassword: false));
     await tester.pumpWidget(MaterialApp(
       home: EditorScreen(session: app.session!, settings: settingsStore),

@@ -61,6 +61,9 @@ dev_dependencies:
 
 # The following section is specific to Flutter packages.
 flutter:
+  assets:
+    - assets/icon/app_icon.png
+
   fonts:
     - family: LXGW WenKai
       fonts:

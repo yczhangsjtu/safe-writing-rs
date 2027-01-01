@@ -1,3 +1,5 @@
+import 'dart:math';
+
 import 'package:flutter/material.dart'; // ignore: deprecated_member_use
 import 'package:flutter/services.dart';
 
@@ -19,7 +21,6 @@ Future<bool> showAppPinVerifyDialog(
   return pin != null;
 }
 
-/// On success returns the verified PIN string (for deriving a key once), otherwise null.
 Future<String?> showAppPinCollectVerifiedDialog(
   BuildContext context, {
   required Future<bool> Function(String pin) verify,
@@ -29,7 +30,12 @@ Future<String?> showAppPinCollectVerifiedDialog(
   return showDialog<String?>(
     context: context,
     barrierDismissible: false,
-    builder: (_) => _AppPinVerifyDialog(verify: verify, title: title, subtitle: subtitle),
+    builder: (_) => _CustomPinDialog(
+      mode: _PinDialogMode.verify,
+      verify: verify,
+      title: title ?? '应用 PIN 验证',
+      subtitle: subtitle ?? '请输入应用 PIN',
+    ),
   );
 }
 
@@ -42,7 +48,8 @@ Future<String?> showAppPinNewPinDialog(
   return showDialog<String?>(
     context: context,
     barrierDismissible: false,
-    builder: (_) => _AppPinNewPinDialog(
+    builder: (_) => _CustomPinDialog(
+      mode: _PinDialogMode.setup,
       title: title,
       subtitle: subtitle,
       submitText: submitText,
@@ -50,226 +57,318 @@ Future<String?> showAppPinNewPinDialog(
   );
 }
 
-class _AppPinVerifyDialog extends StatefulWidget {
-  final Future<bool> Function(String pin) verify;
-  final String? title;
-  final String? subtitle;
-
-  const _AppPinVerifyDialog({required this.verify, this.title, this.subtitle});
-
-  @override
-  State<_AppPinVerifyDialog> createState() => _AppPinVerifyDialogState();
+List<int> shuffledPinDigits(Random rng) {
+  final list = List<int>.generate(10, (i) => i);
+  list.shuffle(rng);
+  return list;
 }
 
-class _AppPinVerifyDialogState extends State<_AppPinVerifyDialog> {
-  final _controller = TextEditingController();
-  bool _obscure = true;
-  bool _busy = false;
-  String? _error;
+enum _PinDialogMode { verify, setup }
 
-  @override
-  void dispose() {
-    _controller.dispose();
-    super.dispose();
-  }
-
-  Future<void> _submit() async {
-    if (_busy) return;
-    final pin = _controller.text.trim();
-    if (pin.isEmpty) {
-      setState(() => _error = '请输入应用 PIN');
-      return;
-    }
-    setState(() {
-      _busy = true;
-      _error = null;
-    });
-    bool ok;
-    try {
-      ok = await widget.verify(pin);
-    } on PinLockedOutException {
-      if (mounted) Navigator.of(context).pop(false);
-      return;
-    }
-    if (!mounted) return;
-    if (ok) {
-      Navigator.of(context).pop(pin);
-      return;
-    }
-    setState(() {
-      _busy = false;
-      _error = '应用 PIN 不正确，请重新输入';
-    });
-    _controller.clear();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return AlertDialog(
-      title: Text(widget.title ?? '应用 PIN 验证'),
-      content: SingleChildScrollView(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              widget.subtitle ?? '第 2 步 / 共 2 步：请输入应用 PIN',
-              style: const TextStyle(fontSize: 13, height: 1.4),
-            ),
-            const SizedBox(height: 14),
-            TextField(
-              key: const Key('app-pin-input-field'),
-              controller: _controller,
-              autofocus: true,
-              obscureText: _obscure,
-              keyboardType: TextInputType.number,
-              inputFormatters: [
-                FilteringTextInputFormatter.digitsOnly,
-                LengthLimitingTextInputFormatter(12),
-              ],
-              onSubmitted: (_) => _submit(),
-              decoration: InputDecoration(
-                labelText: '应用 PIN',
-                border: const OutlineInputBorder(),
-                counterText: '',
-                errorText: _error,
-                suffixIcon: IconButton(
-                  onPressed: () => setState(() => _obscure = !_obscure),
-                  icon: Icon(_obscure ? Icons.visibility_off : Icons.visibility),
-                ),
-              ),
-            ),
-          ],
-        ),
-      ),
-      actions: [
-        TextButton(
-          key: const Key('app-pin-cancel-btn'),
-          onPressed: _busy ? null : () => Navigator.of(context).pop(false),
-          child: const Text('取消'),
-        ),
-        FilledButton(
-          key: const Key('app-pin-submit-btn'),
-          onPressed: _busy ? null : _submit,
-          child: Text(_busy ? '验证中…' : '确定'),
-        ),
-      ],
-    );
-  }
-}
-
-class _AppPinNewPinDialog extends StatefulWidget {
+class _CustomPinDialog extends StatefulWidget {
+  final _PinDialogMode mode;
+  final Future<bool> Function(String pin)? verify;
   final String title;
   final String subtitle;
   final String submitText;
 
-  const _AppPinNewPinDialog({
+  const _CustomPinDialog({
+    required this.mode,
     required this.title,
     required this.subtitle,
-    required this.submitText,
+    this.verify,
+    this.submitText = '保存 PIN',
   });
 
   @override
-  State<_AppPinNewPinDialog> createState() => _AppPinNewPinDialogState();
+  State<_CustomPinDialog> createState() => _CustomPinDialogState();
 }
 
-class _AppPinNewPinDialogState extends State<_AppPinNewPinDialog> {
-  final _pin1 = TextEditingController();
-  final _pin2 = TextEditingController();
-  bool _obscure = true;
+class _CustomPinDialogState extends State<_CustomPinDialog> {
+  final Random _rng = Random.secure();
+  late List<int> _digitsOrder;
+  final List<int> _entered = <int>[];
+  List<int> _firstPass = <int>[];
+  int _pass = 0;
+  bool _busy = false;
   String? _error;
 
   @override
-  void dispose() {
-    _pin1.dispose();
-    _pin2.dispose();
-    super.dispose();
+  void initState() {
+    super.initState();
+    _digitsOrder = shuffledPinDigits(_rng);
   }
 
-  void _submit() {
-    final p1 = _pin1.text.trim();
-    final p2 = _pin2.text.trim();
-    if (!AppPinStore.isValidPinFormat(p1)) {
-      setState(() => _error = '应用 PIN 需为 4–12 位纯数字');
+  void _shuffleAgain() {
+    _digitsOrder = shuffledPinDigits(_rng);
+  }
+
+  String get _phasePrompt {
+    if (widget.mode == _PinDialogMode.setup) {
+      return _pass == 0 ? '输入新 PIN（4–12 位数字）' : '再次输入新 PIN 确认';
+    }
+    return widget.subtitle;
+  }
+
+  void _pressDigit(int d) {
+    if (_busy) return;
+    HapticFeedback.selectionClick();
+    if (_entered.length >= 12) return;
+    setState(() {
+      _entered.add(d);
+      _error = null;
+    });
+  }
+
+  void _backspace() {
+    if (_busy || _entered.isEmpty) return;
+    HapticFeedback.selectionClick();
+    setState(() {
+      _entered.removeLast();
+    });
+  }
+
+  void _clearEntered() {
+    _entered.clear();
+  }
+
+  void _cancel() {
+    if (_busy) return;
+    _clearEntered();
+    _firstPass = <int>[];
+    Navigator.of(context).pop(null);
+  }
+
+  Future<void> _confirm() async {
+    if (_busy) return;
+    if (widget.mode == _PinDialogMode.setup) {
+      final pinStr = _entered.map((e) => '$e').join();
+      if (_pass == 0) {
+        if (!AppPinStore.isValidPinFormat(pinStr)) {
+          setState(() {
+            _error = 'PIN 需为 4–12 位数字';
+            _clearEntered();
+            _shuffleAgain();
+          });
+          return;
+        }
+        setState(() {
+          _firstPass = List<int>.of(_entered);
+          _clearEntered();
+          _error = null;
+          _pass = 1;
+          _shuffleAgain();
+        });
+        return;
+      }
+
+      // Second pass confirmation.
+      var same = _entered.length == _firstPass.length;
+      if (same) {
+        for (var i = 0; i < _entered.length; i++) {
+          if (_entered[i] != _firstPass[i]) {
+            same = false;
+            break;
+          }
+        }
+      }
+      if (!same || !AppPinStore.isValidPinFormat(pinStr)) {
+        setState(() {
+          _error = '两次输入的 PIN 不一致，请重新输入';
+          _clearEntered();
+          _firstPass = <int>[];
+          _pass = 0;
+          _shuffleAgain();
+        });
+        return;
+      }
+      _clearEntered();
+      _firstPass = <int>[];
+      Navigator.of(context).pop(pinStr);
       return;
     }
-    if (p1 != p2) {
-      setState(() => _error = '两次输入的应用 PIN 不一致');
+
+    // Verify mode.
+    if (_entered.isEmpty) return;
+    final pinStr = _entered.map((e) => '$e').join();
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    bool ok = false;
+    try {
+      ok = await widget.verify!(pinStr);
+    } on PinLockedOutException {
+      _clearEntered();
+      if (mounted) Navigator.of(context).pop(null);
       return;
     }
-    Navigator.of(context).pop(p1);
+    _clearEntered();
+    if (!mounted) return;
+    if (ok) {
+      Navigator.of(context).pop(pinStr);
+    } else {
+      setState(() {
+        _busy = false;
+        _error = '应用 PIN 不正确，请重新输入';
+        _shuffleAgain();
+      });
+    }
   }
 
   @override
   Widget build(BuildContext context) {
-    return AlertDialog(
-      title: Text(widget.title),
-      content: SingleChildScrollView(
+    final scheme = Theme.of(context).colorScheme;
+    final padWidth = (MediaQuery.sizeOf(context).width - 96).clamp(240.0, 312.0).toDouble();
+    Widget digitKey(int d) => Expanded(child: _PadKey(
+          key: ValueKey('pin-digit-$d'),
+          onTap: () => _pressDigit(d),
+          child: Text(
+            '$d',
+            style: const TextStyle(fontSize: 24, fontWeight: FontWeight.w600),
+          ),
+        ));
+
+    Widget gap() => const SizedBox(width: 9);
+
+    final rows = <Widget>[
+      Row(children: [digitKey(_digitsOrder[0]), gap(), digitKey(_digitsOrder[1]), gap(), digitKey(_digitsOrder[2])]),
+      const SizedBox(height: 9),
+      Row(children: [digitKey(_digitsOrder[3]), gap(), digitKey(_digitsOrder[4]), gap(), digitKey(_digitsOrder[5])]),
+      const SizedBox(height: 9),
+      Row(children: [digitKey(_digitsOrder[6]), gap(), digitKey(_digitsOrder[7]), gap(), digitKey(_digitsOrder[8])]),
+      const SizedBox(height: 9),
+      Row(children: [
+        digitKey(_digitsOrder[9]),
+        gap(),
+        Expanded(
+          child: SizedBox(
+            height: 56,
+            child: _PadKey(
+              key: const Key('pin-key-backspace'),
+              onTap: _backspace,
+              child: const Icon(Icons.backspace_outlined, size: 22),
+            ),
+          ),
+        ),
+        gap(),
+        Expanded(
+          child: SizedBox(
+            height: 56,
+            child: _PadKey(
+              key: const Key('pin-key-confirm'),
+              onTap: _busy ? null : _confirm,
+              backgroundColor: scheme.primary,
+              foregroundColor: scheme.onPrimary,
+              child: _busy
+                  ? const SizedBox(
+                      width: 22,
+                      height: 22,
+                      child: CircularProgressIndicator(strokeWidth: 2.4),
+                    )
+                  : const Icon(Icons.check, size: 26),
+            ),
+          ),
+        ),
+      ]),
+    ];
+
+    return Dialog(
+      key: const Key('custom-pin-dialog'),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(20, 20, 20, 12),
         child: Column(
           mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text(widget.subtitle, style: const TextStyle(fontSize: 13, height: 1.4)),
+            Align(
+              alignment: Alignment.centerLeft,
+              child: Text(widget.title, style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w600)),
+            ),
             const SizedBox(height: 14),
-            TextField(
-              key: const Key('new-app-pin-field'),
-              controller: _pin1,
-              autofocus: true,
-              obscureText: _obscure,
-              keyboardType: TextInputType.number,
-              inputFormatters: [
-                FilteringTextInputFormatter.digitsOnly,
-                LengthLimitingTextInputFormatter(12),
-              ],
-              decoration: InputDecoration(
-                labelText: '新应用 PIN',
-                border: const OutlineInputBorder(),
-                counterText: '',
-                errorText: _error,
+            const Icon(Icons.lock_outline_rounded, size: 28),
+            const SizedBox(height: 8),
+            SizedBox(
+              key: const Key('pin-pad-prompt'),
+              width: padWidth,
+              child: Text(
+                _phasePrompt,
+                textAlign: TextAlign.center,
+                style: const TextStyle(fontSize: 14),
               ),
             ),
-            const SizedBox(height: 10),
-            TextField(
-              key: const Key('confirm-app-pin-field'),
-              controller: _pin2,
-              obscureText: _obscure,
-              keyboardType: TextInputType.number,
-              inputFormatters: [
-                FilteringTextInputFormatter.digitsOnly,
-                LengthLimitingTextInputFormatter(12),
-              ],
-              onSubmitted: (_) => _submit(),
-              decoration: InputDecoration(
-                labelText: '确认新应用 PIN',
-                border: const OutlineInputBorder(),
-                counterText: '',
-                errorText: _error == null ? null : ' ',
+            const SizedBox(height: 12),
+            SizedBox(
+              key: const Key('custom-pin-pad'),
+              width: padWidth,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  for (final w in rows)
+                    if (w is SizedBox && w.height != null)
+                      w
+                    else
+                      SizedBox(height: 56, child: w),
+                ],
               ),
             ),
-            const SizedBox(height: 4),
+            SizedBox(
+              height: 28,
+              child: _error != null
+                  ? Text(
+                      _error!,
+                      key: const Key('pin-pad-error'),
+                      style: TextStyle(color: Colors.red.shade700, fontSize: 12),
+                    )
+                  : null,
+            ),
             Align(
               alignment: Alignment.centerRight,
-              child: TextButton.icon(
-                onPressed: () => setState(() => _obscure = !_obscure),
-                icon: Icon(_obscure ? Icons.visibility_off : Icons.visibility, size: 18),
-                label: Text(_obscure ? '显示 PIN' : '隐藏 PIN', style: const TextStyle(fontSize: 12)),
+              child: TextButton(
+                key: const Key('pin-key-cancel'),
+                onPressed: _busy ? null : _cancel,
+                child: const Text('取消'),
               ),
             ),
           ],
         ),
       ),
-      actions: [
-        TextButton(
-          key: const Key('new-app-pin-cancel-btn'),
-          onPressed: () => Navigator.of(context).pop(null),
-          child: const Text('取消'),
+    );
+  }
+}
+
+class _PadKey extends StatelessWidget {
+  final VoidCallback? onTap;
+  final Widget child;
+  final Color? backgroundColor;
+  final Color? foregroundColor;
+
+  const _PadKey({
+    super.key,
+    required this.child,
+    this.onTap,
+    this.backgroundColor,
+    this.foregroundColor,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      color: backgroundColor ?? Theme.of(context).colorScheme.surfaceContainerHighest,
+      borderRadius: BorderRadius.circular(14),
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(14),
+        child: Center(
+          child: IconTheme(
+            data: IconThemeData(color: foregroundColor),
+            child: DefaultTextStyle.merge(
+              style: TextStyle(color: foregroundColor),
+              child: child,
+            ),
+          ),
         ),
-        FilledButton(
-          key: const Key('new-app-pin-submit-btn'),
-          onPressed: _submit,
-          child: Text(widget.submitText),
-        ),
-      ],
+      ),
     );
   }
 }

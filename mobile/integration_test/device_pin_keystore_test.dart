@@ -16,6 +16,15 @@ import 'package:safe_writing_mobile/main.dart';
 import 'package:safe_writing_mobile/screens/chat_screen.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+Future<void> enterPadPin(WidgetTester tester, String pin) async {
+  for (final ch in pin.split('')) {
+    await tester.tap(find.byKey(ValueKey('pin-digit-$ch')));
+    await tester.pump(const Duration(milliseconds: 40));
+  }
+  await tester.tap(find.byKey(const Key('pin-key-confirm')));
+  await tester.pump(const Duration(milliseconds: 80));
+}
+
 void main() {
   IntegrationTestWidgetsFlutterBinding.ensureInitialized();
 
@@ -59,16 +68,16 @@ void main() {
         await tester.pump(const Duration(milliseconds: 200));
       }
       await tester.tap(find.byKey(const ValueKey('file-item-双因子真机本')));
-      for (var i = 0; i < 30 && find.byKey(const Key('app-pin-input-field')).evaluate().isEmpty; i++) {
+      for (var i = 0; i < 30 && find.byKey(const Key('custom-pin-pad')).evaluate().isEmpty; i++) {
         await tester.pump(const Duration(milliseconds: 200));
       }
-      expect(find.byKey(const Key('app-pin-input-field')), findsOneWidget);
+      expect(find.byKey(const Key('custom-pin-pad')), findsOneWidget);
+      expect(find.byType(TextField), findsNothing, reason: 'PIN dialog must not use TextField on home list');
       expect(find.textContaining('第 2 步 / 共 2 步'), findsOneWidget);
       expect(app.isUnlocked, isFalse);
 
       // Wrong PIN -> stays locked, session null.
-      await tester.enterText(find.byKey(const Key('app-pin-input-field')), '000000');
-      await tester.tap(find.byKey(const Key('app-pin-submit-btn')));
+      await enterPadPin(tester, '000000');
       for (var i = 0; i < 30 && find.text('应用 PIN 不正确，请重新输入').evaluate().isEmpty; i++) {
         await tester.pump(const Duration(milliseconds: 100));
       }
@@ -77,8 +86,7 @@ void main() {
       expect(app.session, isNull);
 
       // Correct App PIN -> reads real Keystore password and decrypts file.
-      await tester.enterText(find.byKey(const Key('app-pin-input-field')), '482917');
-      await tester.tap(find.byKey(const Key('app-pin-submit-btn')));
+      await enterPadPin(tester, '482917');
       for (var i = 0; i < 40 && app.session == null; i++) {
         await tester.pump(const Duration(milliseconds: 100));
       }

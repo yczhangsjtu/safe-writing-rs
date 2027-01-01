@@ -325,7 +325,13 @@ class _FileListScreenState extends State<FileListScreen> {
       builder: (context, _) {
         return Scaffold(
           appBar: AppBar(
-            title: const Text('Safe Writing'),
+            title: Row(
+              children: [
+                Image.asset('assets/icon/app_icon.png', width: 28, height: 28),
+                const SizedBox(width: 10),
+                const Text('Safe Writing'),
+              ],
+            ),
             actions: [
               IconButton(
                 key: const Key('open-app-pin-settings-btn'),
