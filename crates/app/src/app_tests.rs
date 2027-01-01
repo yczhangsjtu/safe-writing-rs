@@ -1673,3 +1673,129 @@ fn receive_confirm_toggle_and_request_dialog(cx: &mut TestAppContext) {
     assert_eq!(rx2.try_recv(), Ok(false));
     assert!(vcx.debug_bounds("receive-request-backdrop").is_none());
 }
+
+#[gpui::test]
+fn save_and_lock_shortcuts_use_platform_modifier(cx: &mut TestAppContext) {
+    init_test_app(cx);
+    cx.update(crate::bind_app_shortcuts);
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
+    let (core, config_path) = make_session_core(&dir, true);
+    let (view, vcx) = mount_root(cx, core, config_path);
+    draw(vcx);
+
+    type_chinese(&view, vcx, "快捷键保存标记");
+    assert!(vcx.update(|_, cx| view.read(cx).is_dirty(cx)));
+
+    let save_key = if cfg!(target_os = "macos") {
+        "cmd-s"
+    } else {
+        "ctrl-s"
+    };
+    vcx.simulate_keystrokes(save_key);
+    vcx.run_until_parked();
+    draw(vcx);
+    assert!(
+        !vcx.update(|_, cx| view.read(cx).is_dirty(cx)),
+        "{save_key} should save dirty session"
+    );
+
+    type_chinese(&view, vcx, "再改一点");
+    assert!(vcx.update(|_, cx| view.read(cx).is_dirty(cx)));
+    let lock_key = if cfg!(target_os = "macos") {
+        "cmd-l"
+    } else {
+        "ctrl-l"
+    };
+    vcx.simulate_keystrokes(lock_key);
+    vcx.run_until_parked();
+    draw(vcx);
+    assert!(
+        !vcx.update(|_, cx| view.read(cx).has_session(cx)),
+        "{lock_key} should save and lock file"
+    );
+}
+
+#[gpui::test]
+fn passage_menu_pops_down_at_top_and_up_at_bottom(cx: &mut TestAppContext) {
+    init_test_app(cx);
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
+    let (core, config_path) = make_session_core(&dir, true);
+    let (view, vcx) = mount_root(cx, core, config_path);
+    draw(vcx);
+
+    vcx.update(|_, cx| {
+        view.update(cx, |this, cx| {
+            for i in 1..35 {
+                this.create_passage(&format!("测试章节{i}"), cx).unwrap();
+            }
+        });
+    });
+    draw(vcx);
+
+    // Top row: menu drops down below the button.
+    let top_btn_sel: &'static str = "passage-more-0";
+    let top_btn = vcx
+        .debug_bounds(top_btn_sel)
+        .expect("top more button visible");
+    vcx.simulate_click(top_btn.center(), gpui::Modifiers::default());
+    vcx.run_until_parked();
+    draw(vcx);
+    let menu_top = vcx
+        .debug_bounds("passage-menu-popup")
+        .expect("menu open at top");
+    assert!(
+        menu_top.origin.y.as_f32() > top_btn.origin.y.as_f32(),
+        "top row menu should appear below button: menu={menu_top:?} btn={top_btn:?}"
+    );
+    assert!(!vcx.update(|_, cx| view.read(cx).passage_menu_open_up));
+
+    // Close it and scroll passage list to the very bottom.
+    vcx.simulate_click(top_btn.center(), gpui::Modifiers::default());
+    vcx.run_until_parked();
+    let scroll = vcx.update(|_, cx| view.read(cx).passage_scroll.clone());
+    scroll.scroll_to_bottom();
+    draw(vcx);
+
+    let mut last_visible: Option<(usize, gpui::Bounds<gpui::Pixels>)> = None;
+    for i in 0..35 {
+        let sel: &'static str = Box::leak(format!("passage-more-{i}").into_boxed_str());
+        if let Some(b) = vcx.debug_bounds(sel)
+            && last_visible
+                .as_ref()
+                .map(|(_, prev)| b.origin.y > prev.origin.y)
+                .unwrap_or(true)
+        {
+            last_visible = Some((i, b));
+        }
+    }
+    let (bottom_idx, bottom_btn) = last_visible.expect("at least one row visible after scrolling");
+
+    vcx.simulate_click(bottom_btn.center(), gpui::Modifiers::default());
+    vcx.run_until_parked();
+    draw(vcx);
+    let menu_bottom = vcx
+        .debug_bounds("passage-menu-popup")
+        .expect("menu open at bottom");
+    assert!(
+        vcx.update(|_, cx| view.read(cx).passage_menu_open_up),
+        "bottom row {bottom_idx} should open menu upward"
+    );
+    assert!(
+        menu_bottom.origin.y.as_f32() < bottom_btn.origin.y.as_f32(),
+        "bottom row menu should appear above button: menu={menu_bottom:?} btn={bottom_btn:?}"
+    );
+
+    // Menu item is clickable (not occluded/clipped by scroll container).
+    let del_sel: &'static str = Box::leak(format!("passage-del-{bottom_idx}").into_boxed_str());
+    let del_b = vcx.debug_bounds(del_sel).expect("delete item bounds");
+    vcx.simulate_click(del_b.center(), gpui::Modifiers::default());
+    vcx.run_until_parked();
+    draw(vcx);
+    assert_eq!(
+        vcx.update(|_, cx| view.read(cx).passage_menu_open),
+        None,
+        "clicking Delete item in bottom popup should activate and close menu"
+    );
+}

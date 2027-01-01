@@ -221,6 +221,7 @@ pub struct SafeWritingView {
     pending_title_set: Option<String>,
     pub gallery_visible: bool,
     passage_menu_open: Option<usize>,
+    passage_menu_open_up: bool,
     pub gallery_view: Option<Entity<GalleryPanel>>,
     gallery_sub: Option<Subscription>,
     resizable_state: Entity<ResizableState>,
@@ -363,6 +364,7 @@ impl SafeWritingView {
             pending_title_set: None,
             gallery_visible: false,
             passage_menu_open: None,
+            passage_menu_open_up: false,
             gallery_view: None,
             gallery_sub: None,
             resizable_state: cx.new(|_| ResizableState::default()),
@@ -722,7 +724,7 @@ impl SafeWritingView {
         cx.notify();
     }
 
-    /// Original Ctrl+L / Lock button: lock immediately if clean, or save first then lock.
+    /// Lock shortcut (Ctrl+L on Linux/Windows, Cmd+L on macOS): lock immediately if clean, or save first then lock.
     pub fn lock_shortcut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_dirty(cx) {
             if self.save(cx).is_ok() {
@@ -2434,6 +2436,9 @@ impl SafeWritingView {
         let dirty = self.is_dirty(cx);
         let has_regular = !passages.is_empty();
         let num_passages = passages.len();
+        let list_bounds: std::rc::Rc<std::cell::RefCell<Option<gpui::Bounds<gpui::Pixels>>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(None));
+        let list_bounds_prep = list_bounds.clone();
 
         let mut list = div()
             .id("passage-list")
@@ -2491,6 +2496,7 @@ impl SafeWritingView {
                 .child(
                     div()
                         .id(format!("passage-more-{idx}"))
+                        .debug_selector(move || format!("passage-more-{idx}"))
                         .w(px(22.))
                         .h(px(22.))
                         .flex()
@@ -2500,56 +2506,74 @@ impl SafeWritingView {
                         .text_color(pal.text_muted)
                         .cursor_pointer()
                         .child("⋮")
-                        .on_click(move |_ev, _window, cx| {
-                            cx.stop_propagation();
-                            if let Some(view) = w_menu.upgrade() {
-                                view.update(cx, |this, cx| {
-                                    this.passage_menu_open = if this.passage_menu_open == Some(idx)
-                                    {
-                                        None
-                                    } else {
-                                        Some(idx)
-                                    };
-                                    cx.notify();
-                                });
+                        .on_click({
+                            let lb_click = list_bounds.clone();
+                            move |ev, _window, cx| {
+                                cx.stop_propagation();
+                                let click_y = ev.position().y;
+                                let open_up = if let Some(b) = *lb_click.borrow() {
+                                    let below = (b.bottom() - click_y).as_f32();
+                                    let above = (click_y - b.top()).as_f32();
+                                    below < 80.0 && above > below
+                                } else {
+                                    false
+                                };
+                                if let Some(view) = w_menu.upgrade() {
+                                    view.update(cx, |this, cx| {
+                                        this.passage_menu_open =
+                                            if this.passage_menu_open == Some(idx) {
+                                                None
+                                            } else {
+                                                Some(idx)
+                                            };
+                                        this.passage_menu_open_up =
+                                            this.passage_menu_open.is_some() && open_up;
+                                        cx.notify();
+                                    });
+                                }
                             }
                         }),
                 );
 
             if menu_open {
-                row = row.child(
-                    div()
-                        .absolute()
-                        .right(px(4.))
-                        .top(px(30.))
-                        .w(px(110.))
-                        .rounded(px(6.))
-                        .bg(pal.bg_modal)
-                        .border_1()
-                        .border_color(pal.border_faint)
-                        .p_1()
-                        .child(
-                            div()
-                                .id(format!("passage-del-{idx}"))
-                                .px_2()
-                                .py_1p5()
-                                .rounded(px(4.))
-                                .text_size(px(13.))
-                                .text_color(pal.danger)
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(pal.hover_bg))
-                                .child("Delete")
-                                .on_click(move |_ev, window, cx| {
-                                    cx.stop_propagation();
-                                    if let Some(view) = w_del.upgrade() {
-                                        view.update(cx, |this, cx| {
-                                            this.passage_menu_open = None;
-                                            this.remove_passage_at(idx, window, cx);
-                                        });
-                                    }
-                                }),
-                        ),
-                );
+                let mut menu_box = div()
+                    .absolute()
+                    .right(px(4.))
+                    .debug_selector(|| "passage-menu-popup".to_string())
+                    .w(px(110.))
+                    .rounded(px(6.))
+                    .bg(pal.bg_modal)
+                    .border_1()
+                    .border_color(pal.border_faint)
+                    .p_1()
+                    .child(
+                        div()
+                            .id(format!("passage-del-{idx}"))
+                            .debug_selector(move || format!("passage-del-{idx}"))
+                            .px_2()
+                            .py_1p5()
+                            .rounded(px(4.))
+                            .text_size(px(13.))
+                            .text_color(pal.danger)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(pal.hover_bg))
+                            .child("Delete")
+                            .on_click(move |_ev, window, cx| {
+                                cx.stop_propagation();
+                                if let Some(view) = w_del.upgrade() {
+                                    view.update(cx, |this, cx| {
+                                        this.passage_menu_open = None;
+                                        this.remove_passage_at(idx, window, cx);
+                                    });
+                                }
+                            }),
+                    );
+                menu_box = if self.passage_menu_open_up {
+                    menu_box.bottom(px(34.))
+                } else {
+                    menu_box.top(px(30.))
+                };
+                row = row.child(menu_box);
             }
 
             let weak_drag_drop = weak.clone();
@@ -2620,6 +2644,9 @@ impl SafeWritingView {
             .flex()
             .flex_col()
             .overflow_hidden()
+            .on_children_prepainted(move |children, _window, _cx| {
+                *list_bounds_prep.borrow_mut() = children.get(1).copied();
+            })
             .child(
                 h_flex()
                     .p_2()
@@ -2642,25 +2669,49 @@ impl SafeWritingView {
                         },
                     ))
                     .child(if dirty {
-                        Self::icon_button("passage-save", "save", "Save", false, &pal_c, {
-                            let w = weak.clone();
-                            move |_ev, _window, cx| {
-                                if let Some(view) = w.upgrade() {
-                                    view.update(cx, |this, cx| {
-                                        let _ = this.save(cx);
-                                    });
+                        Self::icon_button(
+                            "passage-save",
+                            "save",
+                            if cfg!(target_os = "macos") {
+                                "Save (Cmd+S)"
+                            } else {
+                                "Save (Ctrl+S)"
+                            },
+                            false,
+                            &pal_c,
+                            {
+                                let w = weak.clone();
+                                move |_ev, _window, cx| {
+                                    if let Some(view) = w.upgrade() {
+                                        view.update(cx, |this, cx| {
+                                            let _ = this.save(cx);
+                                        });
+                                    }
                                 }
-                            }
-                        })
+                            },
+                        )
                     } else {
-                        Self::icon_button("passage-lock", "lock", "Lock", false, &pal_c, {
-                            let w = weak.clone();
-                            move |_ev, window, cx| {
-                                if let Some(view) = w.upgrade() {
-                                    view.update(cx, |this, cx| this.lock_current_file(window, cx));
+                        Self::icon_button(
+                            "passage-lock",
+                            "lock",
+                            if cfg!(target_os = "macos") {
+                                "Lock (Cmd+L)"
+                            } else {
+                                "Lock (Ctrl+L)"
+                            },
+                            false,
+                            &pal_c,
+                            {
+                                let w = weak.clone();
+                                move |_ev, window, cx| {
+                                    if let Some(view) = w.upgrade() {
+                                        view.update(cx, |this, cx| {
+                                            this.lock_current_file(window, cx)
+                                        });
+                                    }
                                 }
-                            }
-                        })
+                            },
+                        )
                     })
                     .child(if dirty {
                         div()
@@ -3100,7 +3151,11 @@ impl SafeWritingView {
                             .child(Self::icon_button(
                                 "chat-save-btn",
                                 "save",
-                                "Save (Ctrl+S)",
+                                if cfg!(target_os = "macos") {
+                                    "Save (Cmd+S)"
+                                } else {
+                                    "Save (Ctrl+S)"
+                                },
                                 false,
                                 pal,
                                 {
@@ -3117,7 +3172,11 @@ impl SafeWritingView {
                             .child(Self::icon_button(
                                 "chat-lock-btn",
                                 "lock",
-                                "Lock (Ctrl+L)",
+                                if cfg!(target_os = "macos") {
+                                    "Lock (Cmd+L)"
+                                } else {
+                                    "Lock (Ctrl+L)"
+                                },
                                 false,
                                 pal,
                                 {
@@ -3185,6 +3244,23 @@ impl SafeWritingView {
             )
             .into_any_element()
     }
+}
+
+pub(crate) fn bind_app_shortcuts(cx: &mut gpui::App) {
+    let save_key = if cfg!(target_os = "macos") {
+        "cmd-s"
+    } else {
+        "ctrl-s"
+    };
+    let lock_key = if cfg!(target_os = "macos") {
+        "cmd-l"
+    } else {
+        "ctrl-l"
+    };
+    cx.bind_keys([
+        KeyBinding::new(save_key, SaveDocument, Some("SafeWriting")),
+        KeyBinding::new(lock_key, LockOrCloseFile, Some("SafeWriting")),
+    ]);
 }
 
 fn system_row(
@@ -3295,10 +3371,7 @@ pub fn run(opts: LaunchOptions) -> bool {
             }
             theme::apply_theme("dark", cx);
             markdown_editor::init(cx);
-            cx.bind_keys([
-                KeyBinding::new("ctrl-s", SaveDocument, Some("SafeWriting")),
-                KeyBinding::new("ctrl-l", LockOrCloseFile, Some("SafeWriting")),
-            ]);
+            bind_app_shortcuts(cx);
 
             let mut options = TitleBar::window_options();
             options.window_bounds = Some(WindowBounds::Windowed(Bounds::new(
