@@ -514,6 +514,84 @@ impl AppCore {
         Ok(())
     }
 
+    /// Insert copies of the selected passages from `source` right after the current
+    /// passage in the open article session, in source-file order (indices are sorted
+    /// and deduplicated). Copies image bytes only when referenced by imported content;
+    /// digests are content-addressed so Markdown references stay valid. Leaves the
+    /// current passage index and password unchanged and marks the session dirty.
+    pub fn import_passages_after_current(
+        &mut self,
+        source: &PlainText,
+        selected_indices: &[usize],
+    ) -> Result<usize, Error> {
+        let session = self.current_session.as_mut().ok_or(Error::NoFileOpen)?;
+        if session.plaintext.mode != FileMode::Article {
+            return Err(Error::Message(
+                "Only article files can import passages".to_string(),
+            ));
+        }
+        if source.mode != FileMode::Article {
+            return Err(Error::Message(
+                "Source file is not an article file".to_string(),
+            ));
+        }
+        let mut indices: Vec<usize> = selected_indices.to_vec();
+        indices.sort_unstable();
+        indices.dedup();
+        if indices.is_empty() {
+            return Ok(0);
+        }
+        let src_len = source.num_passages();
+        if let Some(&bad) = indices.iter().find(|&&i| i >= src_len) {
+            return Err(Error::Message(format!(
+                "Source passage index {bad} out of bounds"
+            )));
+        }
+
+        let num_before = session.plaintext.num_passages();
+        let orig_idx = if num_before == 0 {
+            0
+        } else {
+            session.current_passage_index.min(num_before - 1)
+        };
+        let insert_pos = if num_before == 0 { 0 } else { orig_idx + 1 };
+
+        let mut imported_contents = Vec::with_capacity(indices.len());
+        for (offset, &src_idx) in indices.iter().enumerate() {
+            let src_p = source.passages()[src_idx].clone();
+            let pos = insert_pos + offset;
+            session.plaintext.insert_new_passage(pos, src_p.title);
+            session.plaintext.set_content(pos, src_p.content.clone());
+            imported_contents.push(src_p.content);
+        }
+
+        let src_digests: Vec<String> = source
+            .images()
+            .iter()
+            .map(|bytes| sha256_hex(bytes))
+            .collect();
+        for (img_idx, img) in source.images().iter().enumerate() {
+            let digest = &src_digests[img_idx];
+            if session.image_digests.contains_key(digest) {
+                continue;
+            }
+            if !imported_contents
+                .iter()
+                .any(|c| c.contains(digest.as_str()))
+            {
+                continue;
+            }
+            session.plaintext.images_mut().push(img.clone());
+            let new_index = session.plaintext.num_images() - 1;
+            session.image_digests.insert(digest.clone(), new_index);
+        }
+
+        session.dirty = true;
+        let new_len = session.plaintext.num_passages();
+        session.current_passage_index = orig_idx.min(new_len.saturating_sub(1));
+        Ok(indices.len())
+    }
+
     pub fn insert_image(&mut self, image_data: &[u8]) -> Result<String, Error> {
         let session = self.current_session.as_mut().ok_or(Error::NoFileOpen)?;
         let digest = sha256_hex(image_data);

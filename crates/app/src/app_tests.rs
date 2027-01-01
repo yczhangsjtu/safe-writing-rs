@@ -1799,3 +1799,429 @@ fn passage_menu_pops_down_at_top_and_up_at_bottom(cx: &mut TestAppContext) {
         "clicking Delete item in bottom popup should activate and close menu"
     );
 }
+
+fn set_import_password_field(
+    view: &Entity<SafeWritingView>,
+    vcx: &mut VisualTestContext,
+    value: &str,
+) {
+    vcx.update(|window, cx| {
+        let input = view.read(cx).import_password_input.clone();
+        input.update(cx, |inp, cx| inp.set_value(value, window, cx));
+    });
+    vcx.run_until_parked();
+}
+
+#[gpui::test]
+fn import_passages_from_other_safe_file_full_flow(cx: &mut TestAppContext) {
+    init_test_app(cx);
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
+    std::fs::create_dir_all(&dir).unwrap();
+    let config_path = dir.join("config.toml");
+    let core = AppCore::with_config_path(
+        Config {
+            data_dir: dir.to_string_lossy().into_owned(),
+            ..Default::default()
+        },
+        config_path.clone(),
+    );
+
+    let img_bytes = b"IMPORTED-PNG-IMAGE-BYTES".to_vec();
+    let img_digest = safe_writing_core::state::sha256_hex(&img_bytes);
+    let src_pt = safe_writing_core::data_structures::PlainText::from_passages_images(
+        vec![
+            safe_writing_core::data_structures::Passage::new(0, "源一".into(), "源一正文".into()),
+            safe_writing_core::data_structures::Passage::new(
+                1,
+                "源二带图".into(),
+                format!("源二正文 ![img]({img_digest})"),
+            ),
+            safe_writing_core::data_structures::Passage::new(2, "源三".into(), "源三正文".into()),
+        ],
+        vec![img_bytes.clone()],
+    );
+    let src_safe_path = dir.join("源文章.safe");
+    let src_file_bytes = src_pt.encrypt("src-pw");
+    std::fs::write(&src_safe_path, &src_file_bytes).unwrap();
+
+    let chat_pt = safe_writing_core::data_structures::PlainText::new_chat(1, vec![]);
+    std::fs::write(dir.join("聊天源.safe"), chat_pt.encrypt("chat-pw")).unwrap();
+
+    let target_pt = safe_writing_core::data_structures::PlainText::from_passages(
+        ["目标A", "目标B", "目标C"]
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                safe_writing_core::data_structures::Passage::new(
+                    i,
+                    (*t).to_string(),
+                    format!("{t}内容"),
+                )
+            })
+            .collect(),
+    );
+    std::fs::write(dir.join("目标文件.safe"), target_pt.encrypt("cur-pw")).unwrap();
+
+    let mut core = core;
+    core.open_and_decrypt("目标文件", "cur-pw").unwrap();
+    core.set_current_passage(1).unwrap();
+
+    let (view, vcx) = mount_root(cx, core, config_path);
+    draw(vcx);
+    assert_eq!(
+        vcx.update(|_, cx| view
+            .read(cx)
+            .core
+            .read(cx)
+            .get_current_passage_index()
+            .unwrap()),
+        1
+    );
+
+    // Button in passage list header opens modal; candidates exclude current file.
+    let import_btn = vcx
+        .debug_bounds("passage-import-btn")
+        .expect("import button in passage list header");
+    vcx.simulate_click(import_btn.center(), gpui::Modifiers::default());
+    vcx.run_until_parked();
+    draw(vcx);
+    assert!(vcx.debug_bounds("import-passages-backdrop").is_some());
+    let (cands, cur_file) = vcx.update(|_, cx| {
+        let this = view.read(cx);
+        (
+            this.import_candidates.clone(),
+            this.core.read(cx).get_current_file().unwrap(),
+        )
+    });
+    assert_eq!(cur_file, "目标文件");
+    assert_eq!(cands.len(), 2, "two other files only: {cands:?}");
+    assert!(!cands.contains(&"目标文件".to_string()));
+
+    let chat_idx = cands.iter().position(|f| f == "聊天源").unwrap();
+    let src_idx = cands.iter().position(|f| f == "源文章").unwrap();
+
+    // 1) Chat-mode source is rejected with a message after password check.
+    let chat_sel: &'static str = Box::leak(format!("import-file-item-{chat_idx}").into_boxed_str());
+    let chat_row = vcx.debug_bounds(chat_sel).unwrap();
+    vcx.simulate_click(chat_row.center(), gpui::Modifiers::default());
+    vcx.run_until_parked();
+    draw(vcx);
+    assert!(vcx.debug_bounds("import-password-field").is_some());
+    set_import_password_field(&view, vcx, "chat-pw");
+    let pw_ok = vcx.debug_bounds("import-password-submit-btn").unwrap();
+    vcx.simulate_click(pw_ok.center(), gpui::Modifiers::default());
+    vcx.run_until_parked();
+    draw(vcx);
+    assert!(vcx.debug_bounds("import-error-text").is_some());
+    assert!(
+        vcx.update(|_, cx| view.read(cx).import_error.clone())
+            .unwrap()
+            .contains("文章")
+    );
+
+    // Back to file list, choose article source.
+    let back_b = vcx.debug_bounds("import-back-btn").unwrap();
+    vcx.simulate_click(back_b.center(), gpui::Modifiers::default());
+    vcx.run_until_parked();
+    draw(vcx);
+
+    let src_sel: &'static str = Box::leak(format!("import-file-item-{src_idx}").into_boxed_str());
+    let src_row = vcx.debug_bounds(src_sel).unwrap();
+    vcx.simulate_click(src_row.center(), gpui::Modifiers::default());
+    vcx.run_until_parked();
+    draw(vcx);
+
+    // 2) Wrong password via Enter key shows error and leaves current session/editor untouched.
+    set_import_password_field(&view, vcx, "wrong-pw");
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+    draw(vcx);
+    assert!(vcx.debug_bounds("import-error-text").is_some());
+    assert_eq!(
+        vcx.update(|_, cx| view.read(cx).import_error.clone())
+            .as_deref(),
+        Some("密码错误，请重试")
+    );
+    assert_eq!(
+        vcx.update(|_, cx| view.read(cx).core.read(cx).get_current_file().unwrap()),
+        "目标文件"
+    );
+    assert_eq!(
+        vcx.update(|_, cx| view.read(cx).editor.read(cx).source()),
+        "目标B内容"
+    );
+
+    // 3) Correct password -> passage checkbox list with default select-all.
+    set_import_password_field(&view, vcx, "src-pw");
+    let pw_ok2 = vcx.debug_bounds("import-password-submit-btn").unwrap();
+    vcx.simulate_click(pw_ok2.center(), gpui::Modifiers::default());
+    vcx.run_until_parked();
+    draw(vcx);
+    assert!(vcx.debug_bounds("import-passage-item-0").is_some());
+    assert!(vcx.debug_bounds("import-passage-item-2").is_some());
+    assert_eq!(
+        vcx.update(|_, cx| view.read(cx).import_selected.clone()),
+        vec![true, true, true]
+    );
+
+    // Select none -> confirm does nothing; then select all -> toggle item 2 off.
+    let none_b = vcx.debug_bounds("import-select-none-btn").unwrap();
+    vcx.simulate_click(none_b.center(), gpui::Modifiers::default());
+    vcx.run_until_parked();
+    draw(vcx);
+    assert_eq!(
+        vcx.update(|_, cx| view.read(cx).import_selected.clone()),
+        vec![false, false, false]
+    );
+    let confirm_none = vcx.debug_bounds("import-confirm-btn").unwrap();
+    vcx.simulate_click(confirm_none.center(), gpui::Modifiers::default());
+    vcx.run_until_parked();
+    draw(vcx);
+    assert!(vcx.debug_bounds("import-passages-backdrop").is_some());
+    assert_eq!(
+        vcx.update(|_, cx| view.read(cx).core.read(cx).get_passages().unwrap().len()),
+        3
+    );
+
+    let all_b = vcx.debug_bounds("import-select-all-btn").unwrap();
+    vcx.simulate_click(all_b.center(), gpui::Modifiers::default());
+    vcx.run_until_parked();
+    draw(vcx);
+    let item2 = vcx.debug_bounds("import-passage-item-2").unwrap();
+    vcx.simulate_click(item2.center(), gpui::Modifiers::default());
+    vcx.run_until_parked();
+    draw(vcx);
+    assert_eq!(
+        vcx.update(|_, cx| view.read(cx).import_selected.clone()),
+        vec![true, true, false]
+    );
+
+    // Confirm import -> inserted after current chapter (index 1), with referenced image copied.
+    let confirm_b = vcx.debug_bounds("import-confirm-btn").unwrap();
+    vcx.simulate_click(confirm_b.center(), gpui::Modifiers::default());
+    vcx.run_until_parked();
+    draw(vcx);
+    assert!(vcx.debug_bounds("import-passages-backdrop").is_none());
+    let titles: Vec<String> = vcx.update(|_, cx| {
+        view.read(cx)
+            .core
+            .read(cx)
+            .get_passages()
+            .unwrap()
+            .into_iter()
+            .map(|p| p.title)
+            .collect()
+    });
+    assert_eq!(titles, vec!["目标A", "目标B", "源一", "源二带图", "目标C"]);
+    assert_eq!(
+        vcx.update(|_, cx| view.read(cx).passage_index),
+        1,
+        "current passage index unchanged"
+    );
+    assert_eq!(
+        vcx.update(|_, cx| view.read(cx).editor.read(cx).source()),
+        "目标B内容"
+    );
+    assert!(vcx.update(|_, cx| view.read(cx).is_dirty(cx)));
+
+    // Save to disk and verify persistence with original password and source file untouched.
+    vcx.update(|_, cx| {
+        view.update(cx, |this, cx| this.save(cx).unwrap());
+    });
+    let saved_ct = std::fs::read_to_string(dir.join("目标文件.safe")).unwrap();
+    let decrypted =
+        safe_writing_core::data_structures::PlainText::decrypt("cur-pw", &saved_ct).unwrap();
+    assert_eq!(decrypted.passages().len(), 5);
+    assert_eq!(decrypted.images().len(), 1);
+    assert_eq!(decrypted.images()[0], img_bytes);
+    assert_eq!(
+        std::fs::read_to_string(&src_safe_path).unwrap(),
+        src_file_bytes,
+        "source .safe file unchanged"
+    );
+}
+
+#[gpui::test]
+fn import_modal_rejects_chat_session(cx: &mut TestAppContext) {
+    init_test_app(cx);
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path().to_path_buf();
+    let mut c_chat = AppCore::with_config_path(
+        Config {
+            data_dir: d.to_string_lossy().into_owned(),
+            ..Default::default()
+        },
+        d.join("config.toml"),
+    );
+    c_chat
+        .create_file_with_mode("对话文件", "pw", FileMode::Chat)
+        .unwrap();
+    c_chat.open_and_decrypt("对话文件", "pw").unwrap();
+    let (v_chat, vcx_chat) = mount_root(cx, c_chat, d.join("config.toml"));
+    draw(vcx_chat);
+    assert!(vcx_chat.debug_bounds("passage-import-btn").is_none());
+    vcx_chat.update(|window, cx| {
+        v_chat.update(cx, |this, cx| this.open_import_passages_modal(window, cx));
+    });
+    assert!(!vcx_chat.update(|_, cx| v_chat.read(cx).import_passages_open));
+}
+
+#[gpui::test]
+fn import_modal_non_three_line_file_shows_format_error_not_password_error(cx: &mut TestAppContext) {
+    init_test_app(cx);
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
+    std::fs::create_dir_all(&dir).unwrap();
+    let config_path = dir.join("config.toml");
+    let mut core = AppCore::with_config_path(
+        Config {
+            data_dir: dir.to_string_lossy().into_owned(),
+            ..Default::default()
+        },
+        config_path.clone(),
+    );
+    let target_pt = safe_writing_core::data_structures::PlainText::from_passages(vec![
+        safe_writing_core::data_structures::Passage::new(0, "第一章".into(), "正文".into()),
+    ]);
+    std::fs::write(dir.join("当前.safe"), target_pt.encrypt("pw")).unwrap();
+    std::fs::write(dir.join("非三行文件.safe"), b"single-line-data").unwrap();
+    core.open_and_decrypt("当前", "pw").unwrap();
+
+    let (view, vcx) = mount_root(cx, core, config_path);
+    draw(vcx);
+    vcx.update(|window, cx| {
+        view.update(cx, |this, cx| this.open_import_passages_modal(window, cx));
+    });
+    vcx.run_until_parked();
+    draw(vcx);
+    let bad_idx = vcx.update(|_, cx| {
+        view.read(cx)
+            .import_candidates
+            .iter()
+            .position(|f| f == "非三行文件")
+            .unwrap()
+    });
+    let bad_sel: &'static str = Box::leak(format!("import-file-item-{bad_idx}").into_boxed_str());
+    let bad_row = vcx.debug_bounds(bad_sel).unwrap();
+    vcx.simulate_click(bad_row.center(), gpui::Modifiers::default());
+    vcx.run_until_parked();
+    draw(vcx);
+    set_import_password_field(&view, vcx, "任意密码");
+    let pw_ok = vcx.debug_bounds("import-password-submit-btn").unwrap();
+    vcx.simulate_click(pw_ok.center(), gpui::Modifiers::default());
+    vcx.run_until_parked();
+    draw(vcx);
+    let msg = vcx
+        .update(|_, cx| view.read(cx).import_error.clone())
+        .unwrap();
+    assert!(msg.contains("文件格式无效"), "unexpected message: {msg}");
+    assert!(!msg.contains("密码错误"));
+}
+
+#[test]
+fn import_decrypt_error_messages_distinguish_password_format_and_inner_codec() {
+    use safe_writing_core::Error;
+    let dec_err = crate::import_decrypt_error_message(&Error::DecryptionFail);
+    assert!(dec_err.contains("文件格式无效") && !dec_err.contains("密码错误"));
+    let inner_err = crate::import_decrypt_error_message(&Error::InvalidUTF8);
+    assert!(inner_err.contains("密码校验已通过") && !inner_err.contains("Invalid UTF-8"));
+}
+
+#[gpui::test]
+fn import_modal_wheel_scrolls_modal_list_not_background_editor(cx: &mut TestAppContext) {
+    init_test_app(cx);
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
+    std::fs::create_dir_all(&dir).unwrap();
+    let config_path = dir.join("config.toml");
+    let mut core = AppCore::with_config_path(
+        Config {
+            data_dir: dir.to_string_lossy().into_owned(),
+            ..Default::default()
+        },
+        config_path.clone(),
+    );
+
+    let long_md = (0..120)
+        .map(|i| format!("背景正文第{i}行段落，用于让编辑器具有足够滚动高度。\n"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let target_pt = safe_writing_core::data_structures::PlainText::from_passages(vec![
+        safe_writing_core::data_structures::Passage::new(0, "长文章".into(), long_md),
+    ]);
+    std::fs::write(dir.join("当前.safe"), target_pt.encrypt("pw")).unwrap();
+
+    let many_passages: Vec<_> = (0..40)
+        .map(|i| {
+            safe_writing_core::data_structures::Passage::new(
+                i,
+                format!("源章节{i}"),
+                format!("内容{i}"),
+            )
+        })
+        .collect();
+    let src_pt = safe_writing_core::data_structures::PlainText::from_passages(many_passages);
+    std::fs::write(dir.join("源文件.safe"), src_pt.encrypt("src-pw")).unwrap();
+
+    core.open_and_decrypt("当前", "pw").unwrap();
+    let (view, vcx) = mount_root(cx, core, config_path);
+    draw(vcx);
+
+    vcx.update(|window, cx| {
+        view.update(cx, |this, cx| this.open_import_passages_modal(window, cx));
+    });
+    vcx.run_until_parked();
+    draw(vcx);
+
+    // Choose 源文件 and enter correct password through UI to reach passage selection.
+    let src_idx = vcx.update(|_, cx| {
+        view.read(cx)
+            .import_candidates
+            .iter()
+            .position(|f| f == "源文件")
+            .unwrap()
+    });
+    let sel: &'static str = Box::leak(format!("import-file-item-{src_idx}").into_boxed_str());
+    let row_b = vcx.debug_bounds(sel).unwrap();
+    vcx.simulate_click(row_b.center(), gpui::Modifiers::default());
+    vcx.run_until_parked();
+    draw(vcx);
+    set_import_password_field(&view, vcx, "src-pw");
+    let ok_b = vcx.debug_bounds("import-password-submit-btn").unwrap();
+    vcx.simulate_click(ok_b.center(), gpui::Modifiers::default());
+    vcx.run_until_parked();
+    draw(vcx);
+
+    // Also give background editor scroll some room and non-zero starting offset.
+    let bg_max = vcx.update(|_, cx| view.read(cx).scroll.max_offset().y.as_f32());
+    assert!(bg_max > 100.0, "background editor scrollable: max={bg_max}");
+    let bg_scroll = vcx.update(|_, cx| view.read(cx).scroll.clone());
+    bg_scroll.set_offset(gpui::point(gpui::px(0.), gpui::px(60.)));
+    draw(vcx);
+    let bg_before = bg_scroll.offset().y.as_f32();
+
+    let list_b = vcx
+        .debug_bounds("import-passage-list")
+        .expect("passage list visible");
+    let list_offset_before =
+        vcx.update(|_, cx| view.read(cx).import_list_scroll.offset().y.as_f32());
+
+    vcx.simulate_event(gpui::ScrollEvent {
+        position: list_b.center(),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(-180.))),
+        ..Default::default()
+    });
+    draw(vcx);
+    let list_offset_after =
+        vcx.update(|_, cx| view.read(cx).import_list_scroll.offset().y.as_f32());
+    let bg_after = bg_scroll.offset().y.as_f32();
+    assert_ne!(
+        list_offset_after, list_offset_before,
+        "modal list itself should scroll"
+    );
+    assert_eq!(
+        bg_after, bg_before,
+        "background editor must NOT scroll behind modal"
+    );
+}

@@ -41,6 +41,7 @@ use safe_writing_core::{
     AppCore, ChatMessage, FileMode,
     config::{self, Config},
     core::{ConfigUpdate, validate_filename},
+    data_structures::PlainText,
     state::sha256_hex,
     sync::{
         DEFAULT_SYNC_PORT, IncomingFile, IncomingKind, PeerInfo, ReceiveRequestEvent, SyncEngine,
@@ -60,6 +61,30 @@ use crate::{
 
 const FONT_BYTES: &[u8] = include_bytes!("../assets/LXGWWenKaiGB-Regular.ttf");
 actions!(safe_writing, [SaveDocument, LockOrCloseFile,]);
+
+pub(crate) fn import_decrypt_error_message(err: &safe_writing_core::Error) -> String {
+    match err {
+        safe_writing_core::Error::MacFail(_) => "密码错误，请重试".to_string(),
+        safe_writing_core::Error::DecryptionFail => {
+            "文件格式无效或内容已损坏（不是有效的三行加密文件）".to_string()
+        }
+        safe_writing_core::Error::InvalidUTF8
+        | safe_writing_core::Error::InvalidPlaintextFormat
+        | safe_writing_core::Error::Base64DecodeFail
+        | safe_writing_core::Error::InvalidImageFormat
+        | safe_writing_core::Error::FailedToParseJson(_) => {
+            "密码校验已通过，但文件内部内容格式无法解析".to_string()
+        }
+        other => format!("读取失败: {other}"),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportPassagesStep {
+    ChooseFile,
+    EnterPassword,
+    SelectPassages,
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct LaunchOptions {
@@ -222,6 +247,15 @@ pub struct SafeWritingView {
     pub gallery_visible: bool,
     passage_menu_open: Option<usize>,
     passage_menu_open_up: bool,
+    pub import_passages_open: bool,
+    import_step: ImportPassagesStep,
+    import_candidates: Vec<String>,
+    import_source_file: Option<String>,
+    import_password_input: Entity<InputState>,
+    import_error: Option<String>,
+    import_source_plaintext: Option<PlainText>,
+    import_selected: Vec<bool>,
+    import_list_scroll: ScrollHandle,
     pub gallery_view: Option<Entity<GalleryPanel>>,
     gallery_sub: Option<Subscription>,
     resizable_state: Entity<ResizableState>,
@@ -342,6 +376,11 @@ impl SafeWritingView {
                 .default_value(sync_cfg.name.clone())
         });
         let sync_rename_input = cx.new(|cx| InputState::new(window, cx).placeholder("新文件名"));
+        let import_password_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("输入密码")
+                .masked(true)
+        });
 
         let mut this = Self {
             core: core_entity.clone(),
@@ -365,6 +404,15 @@ impl SafeWritingView {
             gallery_visible: false,
             passage_menu_open: None,
             passage_menu_open_up: false,
+            import_passages_open: false,
+            import_step: ImportPassagesStep::ChooseFile,
+            import_candidates: Vec::new(),
+            import_source_file: None,
+            import_password_input,
+            import_error: None,
+            import_source_plaintext: None,
+            import_selected: Vec::new(),
+            import_list_scroll: ScrollHandle::new(),
             gallery_view: None,
             gallery_sub: None,
             resizable_state: cx.new(|_| ResizableState::default()),
@@ -448,6 +496,21 @@ impl SafeWritingView {
             },
         );
         this._subscriptions.push(chat_sub);
+
+        let import_pw_input = this.import_password_input.clone();
+        let import_pw_sub = cx.subscribe_in(
+            &import_pw_input,
+            window,
+            |this, _input, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { shift: false, .. })
+                    && this.import_passages_open
+                    && this.import_step == ImportPassagesStep::EnterPassword
+                {
+                    this.submit_import_password(window, cx);
+                }
+            },
+        );
+        this._subscriptions.push(import_pw_sub);
 
         let core_sub = cx.observe(&this.core, |this, core_ent, cx| {
             this.on_core_observed(core_ent, cx);
@@ -713,6 +776,8 @@ impl SafeWritingView {
         self.passage_index = 0;
         self.gallery_visible = false;
         self.passage_menu_open = None;
+        self.import_passages_open = false;
+        self.import_source_plaintext = None;
         self.gallery_view = None;
         self.gallery_sub = None;
         self.editing_chat_message_id = None;
@@ -2187,6 +2252,11 @@ impl Render for SafeWritingView {
         } else {
             root
         };
+        let root = if self.import_passages_open {
+            root.child(self.render_import_passages_modal(&weak, &pal))
+        } else {
+            root
+        };
         let root = if !self.receive_requests.is_empty() {
             root.child(self.render_receive_request_modal(&weak, &pal))
         } else {
@@ -2668,6 +2738,26 @@ impl SafeWritingView {
                             }
                         },
                     ))
+                    .child(
+                        Self::icon_button(
+                            "passage-import-btn",
+                            "import",
+                            "导入章节",
+                            false,
+                            &pal_c,
+                            {
+                                let w = weak.clone();
+                                move |_ev, window, cx| {
+                                    if let Some(view) = w.upgrade() {
+                                        view.update(cx, |this, cx| {
+                                            this.open_import_passages_modal(window, cx);
+                                        });
+                                    }
+                                }
+                            },
+                        )
+                        .debug_selector(|| "passage-import-btn".to_string()),
+                    )
                     .child(if dirty {
                         Self::icon_button(
                             "passage-save",
@@ -2749,6 +2839,608 @@ impl SafeWritingView {
                         )),
                 )
             })
+            .into_any_element()
+    }
+
+    pub fn open_import_passages_modal(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if !self.has_session(cx) || self.core.read(cx).get_file_mode() != FileMode::Article {
+            return;
+        }
+        let current = self.core.read(cx).get_current_file().unwrap_or_default();
+        let candidates = self
+            .core
+            .read(cx)
+            .list_files()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|f| f != &current)
+            .collect();
+        self.import_candidates = candidates;
+        self.import_source_file = None;
+        self.import_source_plaintext = None;
+        self.import_selected.clear();
+        self.import_error = None;
+        self.import_step = ImportPassagesStep::ChooseFile;
+        self.import_list_scroll.set_offset(point(px(0.), px(0.)));
+        self.passage_menu_open = None;
+        self.import_passages_open = true;
+        cx.notify();
+    }
+
+    pub fn close_import_passages_modal(&mut self, cx: &mut Context<Self>) {
+        self.import_passages_open = false;
+        self.import_source_plaintext = None;
+        self.import_error = None;
+        cx.notify();
+    }
+
+    fn clear_import_password_field(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.import_password_input
+            .update(cx, |inp, cx| inp.set_value("", window, cx));
+    }
+
+    pub fn choose_import_source_file(
+        &mut self,
+        filename: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.import_candidates.iter().any(|f| f == filename) {
+            return;
+        }
+        self.import_source_file = Some(filename.to_string());
+        self.import_step = ImportPassagesStep::EnterPassword;
+        self.import_error = None;
+        self.import_source_plaintext = None;
+        self.import_selected.clear();
+        self.import_list_scroll.set_offset(point(px(0.), px(0.)));
+        self.clear_import_password_field(window, cx);
+        let fh = gpui::Focusable::focus_handle(&self.import_password_input, cx);
+        window.focus(&fh, cx);
+        cx.notify();
+    }
+
+    pub fn submit_import_password(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.import_passages_open || self.import_step != ImportPassagesStep::EnterPassword {
+            return;
+        }
+        let Some(fname) = self.import_source_file.clone() else {
+            return;
+        };
+        let pw = self.import_password_input.read(cx).value().to_string();
+        let opened = self.core.read(cx).open_file(&fname);
+        let ciphertext = match opened {
+            Ok(o)
+                if !o.is_new
+                    && o.ciphertext
+                        .as_deref()
+                        .map(str::trim)
+                        .is_some_and(|s| !s.is_empty()) =>
+            {
+                o.ciphertext.unwrap_or_default()
+            }
+            Ok(_) => {
+                self.import_error = Some("该文件为空文件，没有可导入的章节".to_string());
+                cx.notify();
+                return;
+            }
+            Err(e) => {
+                self.import_error = Some(format!("读取文件失败: {e}"));
+                cx.notify();
+                return;
+            }
+        };
+
+        match PlainText::decrypt(&pw, &ciphertext) {
+            Ok(pt) if pt.mode != FileMode::Article => {
+                self.import_error = Some("该文件不是文章模式，没有文章章节可导入".to_string());
+            }
+            Ok(pt) if pt.passages().is_empty() => {
+                self.import_error = Some("该文件没有可导入的章节".to_string());
+            }
+            Ok(pt) => {
+                let n = pt.passages().len();
+                self.import_selected = vec![true; n];
+                self.import_source_plaintext = Some(pt);
+                self.import_step = ImportPassagesStep::SelectPassages;
+                self.import_error = None;
+                self.import_list_scroll.set_offset(point(px(0.), px(0.)));
+                self.clear_import_password_field(window, cx);
+            }
+            Err(e) => {
+                self.import_error = Some(import_decrypt_error_message(&e));
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn import_back_step(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.import_error = None;
+        self.import_source_plaintext = None;
+        self.import_selected.clear();
+        self.import_list_scroll.set_offset(point(px(0.), px(0.)));
+        self.clear_import_password_field(window, cx);
+        match self.import_step {
+            ImportPassagesStep::EnterPassword => {
+                self.import_step = ImportPassagesStep::ChooseFile;
+                self.import_source_file = None;
+            }
+            ImportPassagesStep::SelectPassages => {
+                self.import_step = ImportPassagesStep::EnterPassword;
+                let fh = gpui::Focusable::focus_handle(&self.import_password_input, cx);
+                window.focus(&fh, cx);
+            }
+            ImportPassagesStep::ChooseFile => {}
+        }
+        cx.notify();
+    }
+
+    pub fn set_all_import_selected(&mut self, selected: bool, cx: &mut Context<Self>) {
+        self.import_selected.fill(selected);
+        cx.notify();
+    }
+
+    pub fn toggle_import_passage(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if let Some(slot) = self.import_selected.get_mut(idx) {
+            *slot = !*slot;
+        }
+        cx.notify();
+    }
+
+    pub fn confirm_import_passages(&mut self, cx: &mut Context<Self>) {
+        if !self.import_passages_open || self.import_step != ImportPassagesStep::SelectPassages {
+            return;
+        }
+        if !self.has_session(cx) || self.core.read(cx).get_file_mode() != FileMode::Article {
+            self.close_import_passages_modal(cx);
+            return;
+        }
+        let selected_indices: Vec<usize> = self
+            .import_selected
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &sel)| if sel { Some(i) } else { None })
+            .collect();
+        if selected_indices.is_empty() {
+            return;
+        }
+        let Some(pt) = self.import_source_plaintext.as_ref() else {
+            return;
+        };
+        let result = self.core.update(cx, |core, _cx| {
+            core.import_passages_after_current(pt, &selected_indices)
+        });
+        match result {
+            Ok(count) => {
+                let src_name = self.import_source_file.clone().unwrap_or_default();
+                self.gallery_visible = false;
+                self.close_import_passages_modal(cx);
+                self.status = format!("已从《{src_name}》导入 {count} 个章节").into();
+                self.status_is_error = false;
+            }
+            Err(e) => {
+                self.import_error = Some(format!("导入章节失败: {e}"));
+            }
+        }
+        cx.notify();
+    }
+
+    fn render_import_passages_modal(
+        &self,
+        weak: &WeakEntity<SafeWritingView>,
+        pal: &theme::Palette,
+    ) -> gpui::AnyElement {
+        let body: gpui::AnyElement = match self.import_step {
+            ImportPassagesStep::ChooseFile => {
+                let mut list = div()
+                    .id("import-file-list")
+                    .debug_selector(|| "import-file-list".to_string())
+                    .max_h(px(340.))
+                    .w_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.import_list_scroll)
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.));
+                if self.import_candidates.is_empty() {
+                    list = list.child(
+                        div()
+                            .py_4()
+                            .text_size(px(13.))
+                            .text_color(pal.text_muted)
+                            .child("没有其他可导入的 Safe 文件"),
+                    );
+                }
+                for (i, f) in self.import_candidates.iter().enumerate() {
+                    let fname = f.clone();
+                    let fname_click = f.clone();
+                    let w = weak.clone();
+                    list = list.child(
+                        div()
+                            .id(format!("import-file-item-{i}"))
+                            .debug_selector(move || format!("import-file-item-{i}"))
+                            .w_full()
+                            .px_3()
+                            .py_2()
+                            .rounded(px(6.))
+                            .bg(pal.bg_card)
+                            .border_1()
+                            .border_color(pal.border_faint)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(pal.hover_bg))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(14.))
+                                    .text_color(pal.text_primary)
+                                    .child(fname),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(pal.text_muted)
+                                    .child("选择"),
+                            )
+                            .on_click(move |_ev, window, cx| {
+                                if let Some(v) = w.upgrade() {
+                                    v.update(cx, |this, cx| {
+                                        this.choose_import_source_file(&fname_click, window, cx)
+                                    });
+                                }
+                            }),
+                    );
+                }
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .text_color(pal.text_muted)
+                            .child("选择要导入章节的 Safe 文件（当前文件已排除）"),
+                    )
+                    .child(list)
+                    .into_any_element()
+            }
+            ImportPassagesStep::EnterPassword => {
+                let fname = self.import_source_file.clone().unwrap_or_default();
+                let mut col = div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .text_color(pal.text_primary)
+                            .child(format!("输入《{fname}》的密码")),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .debug_selector(|| "import-password-field".to_string())
+                            .child(
+                                Input::new(&self.import_password_input)
+                                    .w_full()
+                                    .mask_toggle(),
+                            ),
+                    );
+                if let Some(err) = self.import_error.clone() {
+                    col = col.child(
+                        div()
+                            .id("import-error-text")
+                            .debug_selector(|| "import-error-text".to_string())
+                            .text_size(px(12.))
+                            .text_color(pal.danger)
+                            .child(err),
+                    );
+                }
+                col.child(
+                    h_flex()
+                        .w_full()
+                        .justify_end()
+                        .gap_2()
+                        .child(Self::sync_overlay_btn(
+                            "import-back-btn",
+                            "上一步",
+                            pal.hover_bg,
+                            pal.text_primary,
+                            pal,
+                            {
+                                let w = weak.clone();
+                                move |_ev, window, cx| {
+                                    if let Some(v) = w.upgrade() {
+                                        v.update(cx, |this, cx| this.import_back_step(window, cx));
+                                    }
+                                }
+                            },
+                        ))
+                        .child(Self::sync_overlay_btn(
+                            "import-cancel-btn",
+                            "取消",
+                            pal.hover_bg,
+                            pal.text_primary,
+                            pal,
+                            {
+                                let w = weak.clone();
+                                move |_ev, _window, cx| {
+                                    if let Some(v) = w.upgrade() {
+                                        v.update(cx, |this, cx| {
+                                            this.close_import_passages_modal(cx)
+                                        });
+                                    }
+                                }
+                            },
+                        ))
+                        .child(Self::sync_overlay_btn(
+                            "import-password-submit-btn",
+                            "确认密码",
+                            pal.accent,
+                            pal.accent_text,
+                            pal,
+                            {
+                                let w = weak.clone();
+                                move |_ev, window, cx| {
+                                    if let Some(v) = w.upgrade() {
+                                        v.update(cx, |this, cx| {
+                                            this.submit_import_password(window, cx)
+                                        });
+                                    }
+                                }
+                            },
+                        )),
+                )
+                .into_any_element()
+            }
+            ImportPassagesStep::SelectPassages => {
+                let empty_passages = Vec::new();
+                let passages = self
+                    .import_source_plaintext
+                    .as_ref()
+                    .map(|pt| pt.passages())
+                    .unwrap_or(&empty_passages);
+                let selected_count = self.import_selected.iter().filter(|&&s| s).count();
+                let mut list = div()
+                    .id("import-passage-list")
+                    .debug_selector(|| "import-passage-list".to_string())
+                    .max_h(px(320.))
+                    .w_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.import_list_scroll)
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.));
+                for (i, p) in passages.iter().enumerate() {
+                    let checked = self.import_selected.get(i).copied().unwrap_or(false);
+                    let w_item = weak.clone();
+                    list = list.child(
+                        div()
+                            .id(format!("import-passage-item-{i}"))
+                            .debug_selector(move || format!("import-passage-item-{i}"))
+                            .w_full()
+                            .px_3()
+                            .py_2()
+                            .rounded(px(6.))
+                            .bg(pal.bg_card)
+                            .border_1()
+                            .border_color(pal.border_faint)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(pal.hover_bg))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .w(px(18.))
+                                    .h(px(18.))
+                                    .rounded(px(4.))
+                                    .border_1()
+                                    .border_color(if checked { pal.accent } else { pal.text_muted })
+                                    .bg(if checked { pal.accent } else { pal.bg_card })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(12.))
+                                    .text_color(pal.accent_text)
+                                    .when(checked, |d| d.child("✓")),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(13.))
+                                    .text_color(pal.text_primary)
+                                    .child(if p.title.is_empty() {
+                                        format!("章节 {}", i + 1)
+                                    } else {
+                                        p.title.clone()
+                                    }),
+                            )
+                            .on_click(move |_ev, _window, cx| {
+                                if let Some(v) = w_item.upgrade() {
+                                    v.update(cx, |this, cx| {
+                                        this.toggle_import_passage(i, cx);
+                                    });
+                                }
+                            }),
+                    );
+                }
+                let mut col = div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .gap_2()
+                            .child(Self::sync_overlay_btn(
+                                "import-select-all-btn",
+                                "全选",
+                                pal.hover_bg,
+                                pal.text_primary,
+                                pal,
+                                {
+                                    let w = weak.clone();
+                                    move |_ev, _window, cx| {
+                                        if let Some(v) = w.upgrade() {
+                                            v.update(cx, |this, cx| {
+                                                this.set_all_import_selected(true, cx)
+                                            });
+                                        }
+                                    }
+                                },
+                            ))
+                            .child(Self::sync_overlay_btn(
+                                "import-select-none-btn",
+                                "全不选",
+                                pal.hover_bg,
+                                pal.text_primary,
+                                pal,
+                                {
+                                    let w = weak.clone();
+                                    move |_ev, _window, cx| {
+                                        if let Some(v) = w.upgrade() {
+                                            v.update(cx, |this, cx| {
+                                                this.set_all_import_selected(false, cx)
+                                            });
+                                        }
+                                    }
+                                },
+                            ))
+                            .child(div().text_size(px(12.)).text_color(pal.text_muted).child(
+                                format!(
+                                    "共 {} 章，已选 {selected_count} 章（插入到当前章节后面）",
+                                    passages.len()
+                                ),
+                            )),
+                    )
+                    .child(list);
+                if let Some(err) = self.import_error.clone() {
+                    col = col.child(
+                        div()
+                            .id("import-error-text")
+                            .debug_selector(|| "import-error-text".to_string())
+                            .text_size(px(12.))
+                            .text_color(pal.danger)
+                            .child(err),
+                    );
+                }
+                col.child(
+                    h_flex()
+                        .w_full()
+                        .justify_end()
+                        .gap_2()
+                        .child(Self::sync_overlay_btn(
+                            "import-back-btn",
+                            "上一步",
+                            pal.hover_bg,
+                            pal.text_primary,
+                            pal,
+                            {
+                                let w = weak.clone();
+                                move |_ev, window, cx| {
+                                    if let Some(v) = w.upgrade() {
+                                        v.update(cx, |this, cx| this.import_back_step(window, cx));
+                                    }
+                                }
+                            },
+                        ))
+                        .child(Self::sync_overlay_btn(
+                            "import-cancel-btn",
+                            "取消",
+                            pal.hover_bg,
+                            pal.text_primary,
+                            pal,
+                            {
+                                let w = weak.clone();
+                                move |_ev, _window, cx| {
+                                    if let Some(v) = w.upgrade() {
+                                        v.update(cx, |this, cx| {
+                                            this.close_import_passages_modal(cx)
+                                        });
+                                    }
+                                }
+                            },
+                        ))
+                        .child(Self::sync_overlay_btn(
+                            "import-confirm-btn",
+                            "导入所选章节",
+                            if selected_count > 0 {
+                                pal.accent
+                            } else {
+                                pal.hover_bg
+                            },
+                            if selected_count > 0 {
+                                pal.accent_text
+                            } else {
+                                pal.text_muted
+                            },
+                            pal,
+                            {
+                                let w = weak.clone();
+                                move |_ev, _window, cx| {
+                                    if let Some(v) = w.upgrade() {
+                                        v.update(cx, |this, cx| this.confirm_import_passages(cx));
+                                    }
+                                }
+                            },
+                        )),
+                )
+                .into_any_element()
+            }
+        };
+
+        div()
+            .id("import-passages-backdrop")
+            .debug_selector(|| "import-passages-backdrop".to_string())
+            .absolute()
+            .inset_0()
+            .occlude()
+            .bg(gpui::rgba(0x00000088))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .w(px(600.))
+                    .max_w(px(680.))
+                    .rounded(px(12.))
+                    .bg(pal.bg_modal)
+                    .border_1()
+                    .border_color(pal.border_faint)
+                    .p_4()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .child(div().text_base().child("从其他文件导入章节"))
+                            .child(Self::sync_overlay_btn(
+                                "import-modal-close-btn",
+                                "关闭",
+                                pal.hover_bg,
+                                pal.text_primary,
+                                pal,
+                                {
+                                    let w = weak.clone();
+                                    move |_ev, _window, cx| {
+                                        if let Some(v) = w.upgrade() {
+                                            v.update(cx, |this, cx| {
+                                                this.close_import_passages_modal(cx)
+                                            });
+                                        }
+                                    }
+                                },
+                            )),
+                    )
+                    .child(body),
+            )
             .into_any_element()
     }
 
@@ -3614,6 +4306,7 @@ impl SafeWritingView {
             .id("file-action-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .bg(gpui::rgba(0x00000077))
             .flex()
             .items_center()
@@ -3757,6 +4450,7 @@ impl SafeWritingView {
             .id("send-picker-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .bg(gpui::rgba(0x00000077))
             .flex()
             .items_center()
@@ -3890,6 +4584,7 @@ impl SafeWritingView {
             .id("sync-overlay-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .bg(gpui::rgba(0x00000077))
             .flex()
             .items_center()
@@ -4091,6 +4786,7 @@ impl SafeWritingView {
             .debug_selector(|| "receive-request-backdrop".to_string())
             .absolute()
             .inset_0()
+            .occlude()
             .bg(gpui::rgba(0x00000099))
             .flex()
             .items_center()
@@ -4202,6 +4898,7 @@ impl SafeWritingView {
             .id("sync-incoming-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .bg(gpui::rgba(0x00000088))
             .flex()
             .items_center()
@@ -4343,6 +5040,7 @@ impl SafeWritingView {
             .id("sync-overwrite-warning-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .bg(gpui::rgba(0x00000099))
             .flex()
             .items_center()
