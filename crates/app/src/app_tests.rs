@@ -1135,3 +1135,446 @@ fn chat_input_font_size_scales_with_message_font_size(cx: &mut TestAppContext) {
         "input box height grows: h14={h14:?} h28={h28:?}"
     );
 }
+
+#[gpui::test]
+fn desktop_sync_incoming_rules_and_real_tcp_send(cx: &mut TestAppContext) {
+    use safe_writing_core::state::sha256_hex;
+    use safe_writing_core::sync::{
+        IncomingFile, IncomingKind, PeerInfo, SyncEngine, SyncEvent, SyncSettings,
+    };
+
+    init_test_app(cx);
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("data");
+    std::fs::create_dir_all(&dir).unwrap();
+    let config_path = dir.join("config.toml");
+    let core = AppCore::with_config_path(
+        Config {
+            data_dir: dir.to_string_lossy().into_owned(),
+            ..Default::default()
+        },
+        config_path.clone(),
+    );
+    core.create_file("existing", "pw").unwrap();
+    core.create_file("local_note", "pw").unwrap();
+    let (view, vcx) = mount_root(cx, core, config_path);
+    draw(vcx);
+
+    // Read existing encrypted bytes hash (note: core.create_file writes ciphertext directly on disk).
+    let existing_path = dir.join("existing.safe");
+    let orig_bytes = std::fs::read(&existing_path).unwrap();
+    let existing_hash = sha256_hex(&orig_bytes);
+
+    // 1. BrandNew incoming -> auto-written to disk without prompt.
+    let brand_bytes = b"brand-new-safe-ciphertext".to_vec();
+    vcx.update(|_, cx| {
+        view.update(cx, |this, cx| {
+            this.enqueue_incoming_sync(
+                IncomingFile {
+                    bare_name: "brand_new".to_string(),
+                    bytes: brand_bytes.clone(),
+                    file_hash: sha256_hex(&brand_bytes),
+                    last_sent_hash: None,
+                    peer_name: "手机A".to_string(),
+                    from_ip: "127.0.0.1".to_string(),
+                },
+                cx,
+            );
+        });
+    });
+    assert_eq!(
+        std::fs::read(dir.join("brand_new.safe")).unwrap(),
+        brand_bytes
+    );
+    assert!(vcx.update(|_, cx| view.read(cx).active_sync_incoming.is_none()));
+    assert!(vcx.update(|_, cx| view.read(cx).files.contains(&"brand_new".to_string())));
+
+    // 2. Clean update -> prompts with CleanUpdate kind, does not overwrite until confirmed.
+    let update_bytes = b"new-cipher-bytes-for-existing".to_vec();
+    vcx.update(|_, cx| {
+        view.update(cx, |this, cx| {
+            this.enqueue_incoming_sync(
+                IncomingFile {
+                    bare_name: "existing".to_string(),
+                    bytes: update_bytes.clone(),
+                    file_hash: sha256_hex(&update_bytes),
+                    last_sent_hash: Some(existing_hash.clone()),
+                    peer_name: "手机A".to_string(),
+                    from_ip: "127.0.0.1".to_string(),
+                },
+                cx,
+            );
+        });
+    });
+    assert_eq!(
+        vcx.update(|_, cx| view.read(cx).active_sync_incoming.as_ref().map(|i| i.kind)),
+        Some(IncomingKind::CleanUpdate)
+    );
+    assert_eq!(
+        std::fs::read(&existing_path).unwrap(),
+        orig_bytes,
+        "not overwritten before click"
+    );
+    draw(vcx);
+    vcx.update(|_, cx| {
+        view.update(cx, |this, cx| this.apply_sync_overwrite_current(cx));
+    });
+    assert_eq!(std::fs::read(&existing_path).unwrap(), update_bytes);
+    assert!(vcx.update(|_, cx| view.read(cx).active_sync_incoming.is_none()));
+
+    // 3. Conflict -> rename to a fresh name works; rename to existing name fails safely.
+    let conflict_bytes = b"conflicting-remote-bytes".to_vec();
+    vcx.update(|_, cx| {
+        view.update(cx, |this, cx| {
+            this.enqueue_incoming_sync(
+                IncomingFile {
+                    bare_name: "existing".to_string(),
+                    bytes: conflict_bytes.clone(),
+                    file_hash: sha256_hex(&conflict_bytes),
+                    last_sent_hash: Some("00".repeat(32)),
+                    peer_name: "手机A".to_string(),
+                    from_ip: "127.0.0.1".to_string(),
+                },
+                cx,
+            );
+        });
+    });
+    assert_eq!(
+        vcx.update(|_, cx| view.read(cx).active_sync_incoming.as_ref().map(|i| i.kind)),
+        Some(IncomingKind::Conflict)
+    );
+    vcx.update(|window, cx| {
+        view.update(cx, |this, cx| {
+            this.sync_rename_input.update(cx, |inp, cx| {
+                inp.set_value("local_note", window, cx);
+            });
+            assert!(
+                this.apply_sync_rename_current(cx).is_err(),
+                "existing target rejected"
+            );
+        });
+    });
+    assert!(
+        vcx.update(|_, cx| view.read(cx).active_sync_incoming.is_some()),
+        "still open on invalid rename"
+    );
+    draw(vcx);
+
+    vcx.update(|window, cx| {
+        view.update(cx, |this, cx| {
+            this.sync_rename_input.update(cx, |inp, cx| {
+                inp.set_value("existing_renamed_copy", window, cx);
+            });
+            this.apply_sync_rename_current(cx).unwrap();
+        });
+    });
+    assert_eq!(
+        std::fs::read(dir.join("existing_renamed_copy.safe")).unwrap(),
+        conflict_bytes
+    );
+    assert_eq!(std::fs::read(&existing_path).unwrap(), update_bytes);
+
+    // 4. Conflict overwrite requires warning flag path and overwrites after confirm.
+    vcx.update(|_, cx| {
+        view.update(cx, |this, cx| {
+            this.enqueue_incoming_sync(
+                IncomingFile {
+                    bare_name: "local_note".to_string(),
+                    bytes: b"overwrite-me".to_vec(),
+                    file_hash: sha256_hex(b"overwrite-me"),
+                    last_sent_hash: None,
+                    peer_name: "手机B".to_string(),
+                    from_ip: "127.0.0.2".to_string(),
+                },
+                cx,
+            );
+            // Force conflict explicitly via last_sent_hash mismatch (existing file hash != None).
+            this.active_sync_incoming = Some(super::SyncPendingIncoming {
+                incoming: IncomingFile {
+                    bare_name: "local_note".to_string(),
+                    bytes: b"overwrite-me".to_vec(),
+                    file_hash: sha256_hex(b"overwrite-me"),
+                    last_sent_hash: None,
+                    peer_name: "手机B".to_string(),
+                    from_ip: "127.0.0.2".to_string(),
+                },
+                kind: IncomingKind::Conflict,
+                existing_hash: None,
+                identical: false,
+            });
+            this.confirm_overwrite_warning = true;
+            cx.notify();
+        });
+    });
+    draw(vcx);
+    vcx.update(|_, cx| {
+        view.update(cx, |this, cx| this.apply_sync_overwrite_current(cx));
+    });
+    assert_eq!(
+        std::fs::read(dir.join("local_note.safe")).unwrap(),
+        b"overwrite-me"
+    );
+    assert!(!vcx.update(|_, cx| view.read(cx).confirm_overwrite_warning));
+
+    // 5. Desktop GPUI async send to a real Rust TCP listener over loopback.
+    let rx_disc = free_test_udp_port();
+    let rx_cfg = SyncSettings {
+        port: 0,
+        discovery_port: rx_disc,
+        state_path: tmp.path().join("rx_last_sent.json"),
+        ..Default::default()
+    };
+    let receiver_engine = SyncEngine::start(rx_cfg).unwrap();
+    let rx_port = receiver_engine.tcp_port();
+
+    let expected_disk_bytes = std::fs::read(&existing_path).unwrap();
+    vcx.update(|_, cx| {
+        view.update(cx, |this, cx| {
+            this.sync_engine = None;
+            this.sync_cfg.port = 0;
+            this.sync_cfg.discovery_port = free_test_udp_port();
+            this.sync_cfg.state_path = tmp.path().join("tx_last_sent.json");
+            // Use a fresh sender-only path with own SyncEngine on another free port.
+            this.start_sync_for_test_only(cx);
+        });
+    });
+    vcx.update(|_, cx| {
+        view.update(cx, |this, cx| {
+            let peer = PeerInfo {
+                id: "peer-send".to_string(),
+                name: "测试接收器".to_string(),
+                ip: "127.0.0.1".to_string(),
+                port: rx_port,
+            };
+            let key = peer.key();
+            this.sync_peers = vec![peer];
+            this.selected_sync_peer_key = Some(key.clone());
+            this.send_local_file_to_peer("existing", &key, cx);
+        });
+    });
+
+    let mut got_bytes = None;
+    for _ in 0..120 {
+        vcx.run_until_parked();
+        if let Some(SyncEvent::Incoming(f)) = receiver_engine.try_recv_event() {
+            got_bytes = Some(f.bytes);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let st = vcx.update(|_, cx| view.read(cx).sync_status.clone());
+    assert_eq!(
+        got_bytes.as_deref(),
+        Some(expected_disk_bytes.as_slice()),
+        "status={st}"
+    );
+    drop(receiver_engine);
+}
+
+fn free_test_udp_port() -> u16 {
+    let s = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    s.local_addr().unwrap().port()
+}
+
+#[gpui::test]
+fn sync_overlay_ui_clicks_select_peer_and_send_correct_file(cx: &mut TestAppContext) {
+    fn dbg(vcx: &mut VisualTestContext, sel: String) -> gpui::Bounds<gpui::Pixels> {
+        vcx.debug_bounds(Box::leak(sel.into_boxed_str())).unwrap()
+    }
+
+    use std::io::Read as _;
+    use std::net::TcpListener;
+    use std::time::{Duration, Instant};
+
+    fn json_str<'a>(s: &'a str, key: &str) -> &'a str {
+        let pat = format!("\"{key}\":\"");
+        let start = s.find(&pat).map(|i| i + pat.len()).unwrap_or(0);
+        let rest = &s[start..];
+        let end = rest.find('"').unwrap_or(0);
+        &rest[..end]
+    }
+
+    fn json_usize(s: &str, key: &str) -> usize {
+        let pat = format!("\"{key}\":");
+        let start = s.find(&pat).map(|i| i + pat.len()).unwrap_or(0);
+        s[start..]
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect::<String>()
+            .parse()
+            .unwrap_or(0)
+    }
+
+    init_test_app(cx);
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("data");
+    std::fs::create_dir_all(&dir).unwrap();
+    let config_path = dir.join("config.toml");
+    let core = AppCore::with_config_path(
+        Config {
+            data_dir: dir.to_string_lossy().into_owned(),
+            ..Default::default()
+        },
+        config_path.clone(),
+    );
+    core.create_file("book_alpha", "pw").unwrap();
+    core.create_file("book_beta", "pw").unwrap();
+    let expected_alpha = std::fs::read(dir.join("book_alpha.safe")).unwrap();
+    let expected_beta = std::fs::read(dir.join("book_beta.safe")).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let recv_port = listener.local_addr().unwrap().port();
+    let (frame_tx, frame_rx) = std::sync::mpsc::channel::<(String, Vec<u8>, Option<String>)>();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().take(2) {
+            let Ok(mut s) = stream else { break };
+            let mut len_buf = [0u8; 4];
+            if s.read_exact(&mut len_buf).is_err() {
+                break;
+            }
+            let hlen = u32::from_be_bytes(len_buf) as usize;
+            let mut hbuf = vec![0u8; hlen];
+            if s.read_exact(&mut hbuf).is_err() {
+                break;
+            }
+            let hstr = String::from_utf8(hbuf).unwrap_or_default();
+            let size = json_usize(&hstr, "size");
+            let mut body = vec![0u8; size];
+            if s.read_exact(&mut body).is_err() {
+                break;
+            }
+            let last_hash = if hstr.contains("\"last_sent_hash\":null") {
+                None
+            } else {
+                Some(json_str(&hstr, "last_sent_hash").to_string())
+            };
+            let _ = frame_tx.send((json_str(&hstr, "filename").to_string(), body, last_hash));
+        }
+    });
+
+    let (view, vcx) = mount_root(cx, core, config_path);
+    draw(vcx);
+
+    vcx.update(|window, cx| {
+        view.update(cx, |this, cx| {
+            this.sync_cfg.port = 0;
+            this.sync_cfg.discovery_port = free_test_udp_port();
+            this.sync_cfg.state_path = tmp.path().join("last_sent.json");
+            this.toggle_sync_overlay(window, cx);
+            this.files = vec!["book_alpha".to_string(), "book_beta".to_string()];
+            this.sync_peers = vec![
+                safe_writing_core::sync::PeerInfo {
+                    id: "ui-peer-1".to_string(),
+                    name: "目标一号".to_string(),
+                    ip: "127.0.0.1".to_string(),
+                    port: recv_port,
+                },
+                safe_writing_core::sync::PeerInfo {
+                    id: "ui-peer-2".to_string(),
+                    name: "目标二号".to_string(),
+                    ip: "127.0.0.1".to_string(),
+                    port: 9,
+                },
+            ];
+            cx.notify();
+        });
+    });
+    draw(vcx);
+
+    // Unselected send click produces visible guidance status.
+    let alpha_btn = dbg(vcx, "sync-send-file-btn-book_alpha".to_string());
+    vcx.simulate_click(alpha_btn.center(), gpui::Modifiers::default());
+    vcx.run_until_parked();
+    let st_none = vcx.update(|_, cx| view.read(cx).sync_status.to_string());
+    assert!(
+        st_none.contains("请先"),
+        "expected visible prompt when nothing selected, got {st_none}"
+    );
+
+    // Click peer 2 then peer 1 -> peer 1 selected.
+    let p2_b = dbg(vcx, "sync-peer-ui-peer-2".to_string());
+    vcx.simulate_click(p2_b.center(), gpui::Modifiers::default());
+    vcx.run_until_parked();
+    draw(vcx);
+    let p1_b = dbg(vcx, "sync-peer-ui-peer-1".to_string());
+    vcx.simulate_click(p1_b.center(), gpui::Modifiers::default());
+    vcx.run_until_parked();
+    draw(vcx);
+    let sel = vcx.update(|_, cx| view.read(cx).selected_sync_peer_key.clone());
+    assert_eq!(sel.as_deref(), Some("ui-peer-1"));
+
+    // Peer key is stable even when peer source IP changes (multi-NIC beacon updates).
+    let p_ip_changed = safe_writing_core::sync::PeerInfo {
+        id: "ui-peer-1".to_string(),
+        name: "目标一号".to_string(),
+        ip: "192.168.0.55".to_string(),
+        port: recv_port,
+    };
+    assert_eq!(p_ip_changed.key(), "ui-peer-1");
+
+    // Click book_beta's button -> receiver gets book_beta (proves unique per-row element ids).
+    let beta_btn = dbg(vcx, "sync-send-file-btn-book_beta".to_string());
+    vcx.simulate_click(beta_btn.center(), gpui::Modifiers::default());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut got1 = None;
+    while Instant::now() < deadline {
+        vcx.run_until_parked();
+        if let Ok(v) = frame_rx.try_recv() {
+            got1 = Some(v);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let (name1, bytes1, _) =
+        got1.expect("first TCP frame received after clicking book_beta button");
+    assert_eq!(name1, "book_beta");
+    assert_eq!(bytes1, expected_beta);
+    let bg_exec = vcx.update(|_, cx| cx.background_executor().clone());
+    let mut st1 = String::new();
+    for _ in 0..100 {
+        bg_exec.advance_clock(Duration::from_millis(60));
+        vcx.run_until_parked();
+        st1 = vcx.update(|_, cx| view.read(cx).sync_status.to_string());
+        if st1.contains("已发送") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        st1.contains("已发送《book_beta》"),
+        "status after beta send: {st1}"
+    );
+
+    // Click book_alpha's button -> receiver gets book_alpha.
+    draw(vcx);
+    let alpha_btn2 = dbg(vcx, "sync-send-file-btn-book_alpha".to_string());
+    vcx.simulate_click(alpha_btn2.center(), gpui::Modifiers::default());
+    let deadline2 = Instant::now() + Duration::from_secs(5);
+    let mut got2 = None;
+    while Instant::now() < deadline2 {
+        vcx.run_until_parked();
+        if let Ok(v) = frame_rx.try_recv() {
+            got2 = Some(v);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let (name2, bytes2, _) =
+        got2.expect("second TCP frame received after clicking book_alpha button");
+    assert_eq!(name2, "book_alpha");
+    assert_eq!(bytes2, expected_alpha);
+    let mut st2 = String::new();
+    for _ in 0..100 {
+        bg_exec.advance_clock(Duration::from_millis(60));
+        vcx.run_until_parked();
+        st2 = vcx.update(|_, cx| view.read(cx).sync_status.to_string());
+        if st2.contains("已发送") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        st2.contains("已发送《book_alpha》"),
+        "status after alpha send: {st2}"
+    );
+}

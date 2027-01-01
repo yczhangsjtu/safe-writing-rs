@@ -7,6 +7,7 @@ pub mod error;
 pub mod png;
 pub mod safe_note;
 pub mod state;
+pub mod sync;
 
 pub use core::AppCore;
 pub use data_structures::{ChatMessage, FileMode};

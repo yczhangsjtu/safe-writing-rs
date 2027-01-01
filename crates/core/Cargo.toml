@@ -19,6 +19,8 @@ aes = "0.8"
 hmac = "0.12"
 rand = { version = "0.9", features = ["std_rng"] }
 homedir = "0.3"
+socket2 = "0.6"
+libc = "0.2"
 png = "0.17"
 
 [dev-dependencies]

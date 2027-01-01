@@ -1,0 +1,647 @@
+import 'package:flutter/material.dart'; // ignore: deprecated_member_use
+
+import '../app_controller.dart';
+import '../core/document_codec.dart';
+import '../core/file_store.dart';
+import 'chat_screen.dart';
+import 'editor_screen.dart';
+import 'reader_screen.dart';
+import 'sync_screen.dart';
+
+class FileListScreen extends StatefulWidget {
+  final AppController app;
+
+  const FileListScreen({super.key, required this.app});
+
+  @override
+  State<FileListScreen> createState() => _FileListScreenState();
+}
+
+class _FileListScreenState extends State<FileListScreen> {
+  bool _opening = false;
+  final Map<String, bool> _savedPwMap = {};
+
+  AppController get app => widget.app;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) => _refreshAll());
+  }
+
+  Future<void> _refreshAll() async {
+    await app.refreshFiles();
+    await _refreshSavedMap();
+  }
+
+  Future<void> _refreshSavedMap() async {
+    final entries = await Future.wait(
+      app.files.map((f) async => MapEntry(f, await app.hasSavedPassword(f))),
+    );
+    if (!mounted) return;
+    setState(() {
+      _savedPwMap
+        ..clear()
+        ..addEntries(entries);
+    });
+  }
+
+  Future<void> _onFileTap(String bareName) async {
+    if (_opening) return;
+    final saved = await app.hasSavedPassword(bareName);
+    if (!mounted) return;
+
+    if (saved) {
+      setState(() => _opening = true);
+      try {
+        final outcome = await app.unlockWithSavedCredential(bareName);
+        if (!mounted) return;
+        if (outcome.unlocked && app.session != null) {
+          await _navigateOpened(bareName);
+          return;
+        }
+        if (!outcome.cancelled) {
+          final msg = outcome.errorMessage ?? '验证未通过';
+          app.showToast(msg, isError: true);
+          await _showPasswordDialog(bareName);
+        }
+      } catch (e) {
+        if (mounted) {
+          app.showToast('解锁出错: $e', isError: true);
+          await _showPasswordDialog(bareName);
+        }
+      } finally {
+        if (mounted) setState(() => _opening = false);
+      }
+      return;
+    }
+
+    await _showPasswordDialog(bareName);
+  }
+
+  Future<void> _showPasswordDialog(String bareName) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => _PasswordPromptDialog(
+        bareName: bareName,
+        onSubmit: (password, savePw) async {
+          var sp = savePw;
+          if (sp && !await app.hasAppPin()) {
+            final ok = await app.ensureAppPinBeforeSaving();
+            if (!ok) {
+              return '未设置应用 PIN，密码未保存（可取消勾选“保存密码”后直接打开）';
+            }
+          }
+          return app.unlockManually(bareName, password, savePassword: sp);
+        },
+      ),
+    );
+    await _refreshSavedMap();
+    if (!mounted) return;
+    if (ok == true && app.session != null) {
+      await _navigateOpened(bareName);
+    }
+  }
+
+  Future<void> _navigateOpened(String bareName) async {
+    final session = app.session;
+    if (session == null || !mounted) return;
+
+    if (session.isChat) {
+      await Navigator.of(context).push(
+        MaterialPageRoute(builder: (_) => ChatScreen(session: session)),
+      );
+      app.refreshFiles();
+      return;
+    }
+
+    // Article mode: choose Reading or Editing mode on open.
+    final mode = await showModalBottomSheet<String>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Padding(
+              padding: const EdgeInsets.all(16),
+              child: Text('打开方式',
+                  style: Theme.of(context).textTheme.titleMedium),
+            ),
+            ListTile(
+              key: const Key('open-reader-mode-tile'),
+              leading: const Icon(Icons.menu_book_outlined),
+              title: const Text('阅读模式'),
+              onTap: () => Navigator.of(ctx).pop('read'),
+            ),
+            ListTile(
+              key: const Key('open-edit-mode-tile'),
+              leading: const Icon(Icons.edit_note_outlined),
+              title: const Text('编辑模式'),
+              onTap: () => Navigator.of(ctx).pop('edit'),
+            ),
+            const SizedBox(height: 8),
+          ],
+        ),
+      ),
+    );
+    if (!mounted || mode == null || app.session == null) return;
+    if (mode == 'read') {
+      app.enterReaderMode();
+      await Navigator.of(context).push(
+        MaterialPageRoute(builder: (_) => ReaderScreen(session: app.session!, settings: app.settings)),
+      );
+    } else {
+      await Navigator.of(context).push(
+        MaterialPageRoute(builder: (_) => EditorScreen(session: app.session!, settings: app.settings)),
+      );
+    }
+    app.refreshFiles();
+  }
+
+  Future<void> _showNewFileDialog() async {
+    final created = await showDialog<({String name, String password, DocMode mode, bool savePw})>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => _NewFileDialog(fileStore: app.fileStore),
+    );
+    if (created == null || !mounted) return;
+
+    var savePw = created.savePw;
+    if (savePw && !await app.hasAppPin()) {
+      final ok = await app.ensureAppPinBeforeSaving();
+      if (!ok) {
+        savePw = false;
+        if (mounted) app.showToast('未设置应用 PIN，本次未保存密码');
+      }
+    }
+    if (!mounted) return;
+    final cipher = _buildInitialCipher(created.mode, created.password);
+    await app.fileStore.writeEncrypted(created.name, cipher);
+    final err = await app.unlockManually(created.name, created.password, savePassword: savePw);
+    await app.refreshFiles();
+    if (!mounted) return;
+    if (err != null) {
+      app.showToast('新建文件打开失败: $err', isError: true);
+      return;
+    }
+    await _navigateOpened(created.name);
+  }
+
+  String _buildInitialCipher(DocMode mode, String password) {
+    if (mode == DocMode.chat) {
+      return encryptSafeDocument(SafeDocument.chat(), password);
+    }
+    final doc = SafeDocument(
+      mode: DocMode.article,
+      nextId: 1,
+      passages: [PassageData(id: 0, title: '第一章', content: '')],
+    );
+    return encryptSafeDocument(doc, password);
+  }
+
+  Future<void> _showAppPinSettingsSheet() async {
+    var hasPin = await app.hasAppPin();
+    if (!mounted) return;
+    await showModalBottomSheet(
+      context: context,
+      builder: (sheetCtx) => StatefulBuilder(
+        builder: (ctx, setSheetState) => SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(20, 18, 20, 24),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('应用独立 PIN', style: Theme.of(ctx).textTheme.titleLarge),
+                const SizedBox(height: 8),
+                const Text(
+                  '独立于手机锁屏密码，只在本 App 使用。已保存密码的笔记本打开时严格分两步：第 1 步系统指纹验证，第 2 步输入此应用 PIN；两步都通过后才从手机安全存储读取文件密码。',
+                  style: TextStyle(fontSize: 13, height: 1.5),
+                ),
+                const SizedBox(height: 14),
+                Text(
+                  hasPin ? '状态：已设置应用 PIN' : '状态：尚未设置应用 PIN（保存密码前需先设置）',
+                  key: const Key('app-pin-status-text'),
+                  style: TextStyle(fontWeight: FontWeight.w600, color: hasPin ? Colors.teal.shade700 : Colors.orange.shade800),
+                ),
+                const SizedBox(height: 14),
+                SizedBox(
+                  width: double.infinity,
+                  child: FilledButton.icon(
+                    key: const Key('setup-app-pin-btn'),
+                    onPressed: () async {
+                      await app.setupOrChangeAppPin();
+                      final nowHas = await app.hasAppPin();
+                      setSheetState(() => hasPin = nowHas);
+                    },
+                    icon: const Icon(Icons.pin),
+                    label: Text(hasPin ? '修改应用 PIN' : '设置应用 PIN'),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+    await _refreshSavedMap();
+  }
+
+  Future<void> _showManageDialog(String bareName) async {
+    final hasSaved = await app.hasSavedPassword(bareName);
+    if (!mounted) return;
+    await showModalBottomSheet(
+      context: context,
+      builder: (sheetCtx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              title: Text('《$bareName》',
+                  style: Theme.of(context).textTheme.titleMedium),
+            ),
+            SwitchListTile(
+              key: const Key('manage-saved-password-switch'),
+              title: const Text('保存密码到手机'),
+              value: hasSaved,
+              onChanged: (v) async {
+                Navigator.of(sheetCtx).pop();
+                if (!v) {
+                  // Cancel saving: guarantee deletion from Keystore-backed storage.
+                  await app.credentials.deletePassword(bareName);
+                  if (mounted) {
+                    await _refreshSavedMap();
+                    app.showToast('已从手机安全存储彻底删除《$bareName》的密码');
+                  }
+                } else {
+                  if (mounted) _showPasswordDialog(bareName);
+                }
+              },
+            ),
+            ListTile(
+              leading: Icon(Icons.delete_forever_outlined, color: Colors.red.shade700),
+              title: Text('删除笔记本文件《$bareName》',
+                  style: TextStyle(color: Colors.red.shade700)),
+              onTap: () async {
+                Navigator.of(sheetCtx).pop();
+                final confirm = await showDialog<bool>(
+                  context: context,
+                  builder: (c) => AlertDialog(
+                    title: const Text('删除文件'),
+                    content: Text('确定删除加密文件《$bareName.safe》吗？此操作不可恢复。'),
+                    actions: [
+                      TextButton(
+                        onPressed: () => Navigator.of(c).pop(false),
+                        child: const Text('取消'),
+                      ),
+                      FilledButton(
+                        style: FilledButton.styleFrom(backgroundColor: Colors.red.shade700),
+                        onPressed: () => Navigator.of(c).pop(true),
+                        child: const Text('删除'),
+                      ),
+                    ],
+                  ),
+                );
+                if (confirm == true) {
+                  await app.credentials.deletePassword(bareName);
+                  await app.fileStore.deleteFile(bareName);
+                  await app.refreshFiles();
+                }
+              },
+            ),
+            const SizedBox(height: 12),
+          ],
+        ),
+      ),
+    );
+    if (mounted) setState(() {});
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: app,
+      builder: (context, _) {
+        return Scaffold(
+          appBar: AppBar(
+            title: const Text('Safe Writing'),
+            actions: [
+              IconButton(
+                key: const Key('open-app-pin-settings-btn'),
+                tooltip: '应用 PIN 设置',
+                icon: const Icon(Icons.dialpad_outlined),
+                onPressed: () => _showAppPinSettingsSheet(),
+              ),
+              IconButton(
+                key: const Key('open-sync-btn'),
+                tooltip: '局域网同步',
+                icon: const Icon(Icons.wifi_tethering_outlined),
+                onPressed: () {
+                  Navigator.of(context).push(
+                    MaterialPageRoute(builder: (_) => SyncScreen(app: app)),
+                  );
+                },
+              ),
+            ],
+          ),
+          body: app.files.isEmpty
+              ? Center(
+                  child: app.filesLoading
+                      ? const CircularProgressIndicator()
+                      : Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(Icons.folder_open_outlined,
+                                size: 56, color: Colors.grey.shade500),
+                            const SizedBox(height: 12),
+                            Text('还没有加密笔记本',
+                                style: TextStyle(color: Colors.grey.shade600)),
+                            const SizedBox(height: 6),
+                          ],
+                        ),
+                )
+              : RefreshIndicator(
+                  onRefresh: app.refreshFiles,
+                  child: ListView.builder(
+                    key: const Key('file-list-view'),
+                    itemCount: app.files.length,
+                    itemBuilder: (context, i) {
+                      final name = app.files[i];
+                      return Builder(
+                        builder: (context) {
+                          final saved = _savedPwMap[name] ?? false;
+                          return Card(
+                            margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+                            child: ListTile(
+                              key: ValueKey('file-item-$name'),
+                              leading: Icon(
+                                saved ? Icons.lock_rounded : Icons.description_outlined,
+                                color: saved
+                                    ? Theme.of(context).colorScheme.primary
+                                    : null,
+                              ),
+                              title: Text(name, style: const TextStyle(fontSize: 17)),
+                              trailing: IconButton(
+                                icon: const Icon(Icons.more_vert),
+                                tooltip: '密码与文件管理',
+                                onPressed: () => _showManageDialog(name),
+                              ),
+                              onTap: _opening ? null : () => _onFileTap(name),
+                            ),
+                          );
+                        },
+                      );
+                    },
+                  ),
+                ),
+          floatingActionButton: FloatingActionButton.extended(
+            key: const Key('new-file-fab'),
+            onPressed: _opening ? null : _showNewFileDialog,
+            icon: const Icon(Icons.add),
+            label: const Text('新建'),
+          ),
+        );
+      },
+    );
+  }
+}
+
+class _NewFileDialog extends StatefulWidget {
+  final FileStore fileStore;
+  const _NewFileDialog({required this.fileStore});
+
+  @override
+  State<_NewFileDialog> createState() => _NewFileDialogState();
+}
+
+class _NewFileDialogState extends State<_NewFileDialog> {
+  final _nameCtrl = TextEditingController();
+  final _pw1Ctrl = TextEditingController();
+  final _pw2Ctrl = TextEditingController();
+  DocMode _mode = DocMode.article;
+  bool _savePw = false;
+  String? _error;
+
+  @override
+  void dispose() {
+    _nameCtrl.dispose();
+    _pw1Ctrl.dispose();
+    _pw2Ctrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    try {
+      final clean = validateBareFileName(_nameCtrl.text);
+      if (await widget.fileStore.exists(clean)) {
+        setState(() => _error = '同名文件已存在（文件模式不能更改）');
+        return;
+      }
+      final p1 = _pw1Ctrl.text;
+      if (p1.isEmpty) {
+        setState(() => _error = '密码不能为空');
+        return;
+      }
+      if (p1 != _pw2Ctrl.text) {
+        setState(() => _error = '两次输入的密码不一致');
+        return;
+      }
+      if (!mounted) return;
+      Navigator.of(context).pop(
+        (name: clean, password: p1, mode: _mode, savePw: _savePw),
+      );
+    } on FileStoreException catch (e) {
+      setState(() => _error = e.message);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('新建加密文件'),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              key: const Key('new-file-name-field'),
+              controller: _nameCtrl,
+              autofocus: true,
+              textInputAction: TextInputAction.next,
+              decoration: const InputDecoration(
+                labelText: '文件名（不含 .safe）',
+                border: OutlineInputBorder(),
+              ),
+            ),
+            const SizedBox(height: 14),
+            const Align(
+              alignment: Alignment.centerLeft,
+              child: Text('文件模式', style: TextStyle(fontSize: 13)),
+            ),
+            const SizedBox(height: 6),
+            SegmentedButton<DocMode>(
+              key: const Key('new-file-mode-segmented'),
+              segments: const [
+                ButtonSegment(value: DocMode.article, label: Text('文章模式')),
+                ButtonSegment(value: DocMode.chat, label: Text('聊天模式')),
+              ],
+              selected: {_mode},
+              onSelectionChanged: (set) => setState(() => _mode = set.first),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              key: const Key('new-file-pw1-field'),
+              controller: _pw1Ctrl,
+              obscureText: true,
+              textInputAction: TextInputAction.next,
+              decoration: const InputDecoration(
+                labelText: '密码',
+                border: OutlineInputBorder(),
+              ),
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              key: const Key('new-file-pw2-field'),
+              controller: _pw2Ctrl,
+              obscureText: true,
+              textInputAction: TextInputAction.done,
+              onSubmitted: (_) => _submit(),
+              decoration: const InputDecoration(
+                labelText: '确认密码',
+                border: OutlineInputBorder(),
+              ),
+            ),
+            if (_error != null) ...[
+              const SizedBox(height: 10),
+              Text(_error!, style: TextStyle(color: Colors.red.shade700, fontSize: 13)),
+            ],
+            const SizedBox(height: 4),
+            CheckboxListTile(
+              key: const Key('new-file-save-pw-checkbox'),
+              contentPadding: EdgeInsets.zero,
+              value: _savePw,
+              onChanged: (v) => setState(() => _savePw = v ?? false),
+              title: const Text('保存密码到手机', style: TextStyle(fontSize: 13)),
+              controlAffinity: ListTileControlAffinity.leading,
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          key: const Key('new-file-cancel-btn'),
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          key: const Key('new-file-create-btn'),
+          onPressed: _submit,
+          child: const Text('创建'),
+        ),
+      ],
+    );
+  }
+}
+
+
+class _PasswordPromptDialog extends StatefulWidget {
+  final String bareName;
+  final Future<String?> Function(String password, bool savePassword) onSubmit;
+
+  const _PasswordPromptDialog({
+    required this.bareName,
+    required this.onSubmit,
+  });
+
+  @override
+  State<_PasswordPromptDialog> createState() => _PasswordPromptDialogState();
+}
+
+class _PasswordPromptDialogState extends State<_PasswordPromptDialog> {
+  final TextEditingController _pwCtrl = TextEditingController();
+  bool _obscure = true;
+  bool _savePw = false;
+  bool _busy = false;
+  String? _error;
+
+  @override
+  void dispose() {
+    _pwCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    if (_busy) return;
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    String? err;
+    try {
+      err = await widget.onSubmit(_pwCtrl.text, _savePw);
+    } catch (e) {
+      err = e.toString();
+    }
+    if (!mounted) return;
+    if (err != null) {
+      setState(() {
+        _busy = false;
+        _error = err;
+      });
+      return;
+    }
+    Navigator.of(context).pop(true);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: Text('解锁《${widget.bareName}》'),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              key: const Key('unlock-password-field'),
+              controller: _pwCtrl,
+              obscureText: _obscure,
+              autofocus: true,
+              onSubmitted: _busy ? null : (_) => _submit(),
+              decoration: InputDecoration(
+                labelText: '密码',
+                errorText: _error,
+                border: const OutlineInputBorder(),
+                suffixIcon: IconButton(
+                  icon: Icon(_obscure ? Icons.visibility_off : Icons.visibility),
+                  onPressed: () => setState(() => _obscure = !_obscure),
+                ),
+              ),
+            ),
+            const SizedBox(height: 6),
+            CheckboxListTile(
+              key: const Key('save-password-checkbox'),
+              contentPadding: EdgeInsets.zero,
+              value: _savePw,
+              onChanged: _busy ? null : (v) => setState(() => _savePw = v ?? false),
+              title: const Text('保存密码到手机', style: TextStyle(fontSize: 14)),
+              controlAffinity: ListTileControlAffinity.leading,
+            ),
+            if (_busy) const LinearProgressIndicator(),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: _busy ? null : () => Navigator.of(context).pop(false),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          key: const Key('unlock-submit-btn'),
+          onPressed: _busy ? null : _submit,
+          child: const Text('打开'),
+        ),
+      ],
+    );
+  }
+}

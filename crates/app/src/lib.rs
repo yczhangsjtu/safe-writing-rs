@@ -8,7 +8,7 @@ mod app_tests;
 
 use std::{
     borrow::Cow,
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -40,7 +40,12 @@ use markdown_editor::{BlockEditor, BlockEditorEvent, BlockEditorState, Clipboard
 use safe_writing_core::{
     AppCore, ChatMessage, FileMode,
     config::{self, Config},
-    core::ConfigUpdate,
+    core::{ConfigUpdate, validate_filename},
+    state::sha256_hex,
+    sync::{
+        DEFAULT_SYNC_PORT, IncomingFile, IncomingKind, PeerInfo, SyncEngine, SyncEvent,
+        SyncSettings, classify_incoming, load_sync_settings_file, save_sync_settings_file,
+    },
 };
 
 use crate::{
@@ -186,6 +191,14 @@ pub fn prepare_session(
     Ok((core, index, source))
 }
 
+#[derive(Clone)]
+pub struct SyncPendingIncoming {
+    pub incoming: IncomingFile,
+    pub kind: IncomingKind,
+    pub existing_hash: Option<String>,
+    pub identical: bool,
+}
+
 pub struct SafeWritingView {
     pub core: Entity<AppCore>,
     pub config_path: PathBuf,
@@ -217,6 +230,23 @@ pub struct SafeWritingView {
     passage_scroll: ScrollHandle,
     known_image_count: usize,
     allow_close: bool,
+    sync_cfg: SyncSettings,
+    sync_settings_file_path: PathBuf,
+    sync_engine: Option<SyncEngine>,
+    sync_poll_started: bool,
+    pub sync_peers: Vec<PeerInfo>,
+    pub sync_overlay_open: bool,
+    pub sync_port_input: Entity<InputState>,
+    pub sync_name_input: Entity<InputState>,
+    sync_peers_scroll: ScrollHandle,
+    sync_files_scroll: ScrollHandle,
+    pub selected_sync_peer_key: Option<String>,
+    pub sync_status: SharedString,
+    sync_incoming_queue: VecDeque<SyncPendingIncoming>,
+    pub active_sync_incoming: Option<SyncPendingIncoming>,
+    pending_sync_rename_set: Option<String>,
+    pub confirm_overwrite_warning: bool,
+    pub sync_rename_input: Entity<InputState>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -291,6 +321,24 @@ impl SafeWritingView {
             }
         });
 
+        let cfg_dir = config_path
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("."));
+        let (sync_cfg, sync_settings_file_path) =
+            load_sync_settings_file(&config_path, cfg_dir.join("sync_last_sent.json"));
+        let sync_port_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("端口")
+                .default_value(sync_cfg.port.to_string())
+        });
+        let sync_name_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("本机名称")
+                .default_value(sync_cfg.name.clone())
+        });
+        let sync_rename_input = cx.new(|cx| InputState::new(window, cx).placeholder("新文件名"));
+
         let mut this = Self {
             core: core_entity.clone(),
             config_path,
@@ -322,6 +370,23 @@ impl SafeWritingView {
             passage_scroll: ScrollHandle::new(),
             known_image_count,
             allow_close: false,
+            sync_cfg,
+            sync_settings_file_path,
+            sync_engine: None,
+            sync_poll_started: false,
+            sync_peers: Vec::new(),
+            sync_overlay_open: false,
+            sync_port_input,
+            sync_name_input,
+            sync_peers_scroll: ScrollHandle::new(),
+            sync_files_scroll: ScrollHandle::new(),
+            selected_sync_peer_key: None,
+            sync_status: "".into(),
+            sync_incoming_queue: VecDeque::new(),
+            active_sync_incoming: None,
+            pending_sync_rename_set: None,
+            confirm_overwrite_warning: false,
+            sync_rename_input,
             _subscriptions: Vec::new(),
         };
 
@@ -1420,6 +1485,409 @@ impl SafeWritingView {
         self.gallery_view.clone().unwrap()
     }
 
+    pub fn toggle_sync_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_overlay_open = !self.sync_overlay_open;
+        if self.sync_overlay_open
+            && self.sync_engine.is_none()
+            && let Err(e) = self.start_sync_listener(window, cx)
+        {
+            self.sync_status = format!("同步未启动: {e}").into();
+        }
+        cx.notify();
+    }
+
+    pub fn start_sync_for_test_only(&mut self, _cx: &mut Context<Self>) {
+        if self.sync_engine.is_none()
+            && let Ok(engine) = SyncEngine::start(self.sync_cfg.clone())
+        {
+            self.sync_cfg.port = engine.tcp_port();
+            self.sync_engine = Some(engine);
+        }
+    }
+
+    pub fn start_sync_listener(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if self.sync_engine.is_none() {
+            let engine = SyncEngine::start(self.sync_cfg.clone())?;
+            self.sync_cfg.port = engine.tcp_port();
+            self.sync_engine = Some(engine);
+            self.sync_status =
+                format!("同步已启动（端口 {}，等待附近设备）", self.sync_cfg.port).into();
+        }
+        self.ensure_sync_poll_task(window, cx);
+        cx.notify();
+        Ok(())
+    }
+
+    fn ensure_sync_poll_task(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.sync_poll_started {
+            return;
+        }
+        self.sync_poll_started = true;
+        cx.spawn(async move |weak, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(200))
+                    .await;
+                let alive = weak
+                    .update(cx, |this, cx| {
+                        this.collect_sync_events(cx);
+                    })
+                    .is_ok();
+                if !alive {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn collect_sync_events(&mut self, cx: &mut Context<Self>) {
+        loop {
+            let ev = self.sync_engine.as_ref().and_then(|e| e.try_recv_event());
+            let Some(ev) = ev else { break };
+            match ev {
+                SyncEvent::PeersChanged(list) => {
+                    self.sync_peers = list;
+                    if let Some(sel) = &self.selected_sync_peer_key
+                        && !self.sync_peers.iter().any(|p| p.key() == *sel)
+                    {
+                        self.selected_sync_peer_key = None;
+                    }
+                    cx.notify();
+                }
+                SyncEvent::Incoming(incoming) => {
+                    self.enqueue_incoming_sync(incoming, cx);
+                }
+            }
+        }
+    }
+
+    fn local_safe_path(&self, bare_name: &str, cx: &App) -> PathBuf {
+        PathBuf::from(self.core.read(cx).get_data_dir()).join(format!("{bare_name}.safe"))
+    }
+
+    fn existing_local_hash(&self, bare_name: &str, cx: &App) -> Option<String> {
+        if validate_filename(bare_name).is_err() {
+            return None;
+        }
+        let path = self.local_safe_path(bare_name, cx);
+        let bytes = std::fs::read(path).ok()?;
+        Some(sha256_hex(&bytes))
+    }
+
+    fn write_local_bytes_atomic(
+        &self,
+        bare_name: &str,
+        bytes: &[u8],
+        cx: &App,
+    ) -> Result<(), String> {
+        validate_filename(bare_name).map_err(|e| e.to_string())?;
+        let path = self.local_safe_path(bare_name, cx);
+        let tmp = path.with_extension(format!("safe.sync-tmp-{}", std::process::id()));
+        std::fs::write(&tmp, bytes).map_err(|e| format!("写入临时文件失败: {e}"))?;
+        std::fs::rename(&tmp, &path).map_err(|e| format!("保存文件失败: {e}"))?;
+        if let Some(engine) = self.sync_engine.as_ref() {
+            let h = safe_writing_core::state::sha256_hex(bytes);
+            engine.remember_received_hash(bare_name, &h);
+        }
+        Ok(())
+    }
+
+    fn suggested_unique_name(&self, bare_name: &str, cx: &App) -> String {
+        if self.local_safe_path(bare_name, cx).exists() {
+            for i in 1..1000 {
+                let candidate = format!("{bare_name} ({i})");
+                if !self.local_safe_path(&candidate, cx).exists() {
+                    return candidate;
+                }
+            }
+        }
+        bare_name.to_string()
+    }
+
+    pub fn enqueue_incoming_sync(&mut self, incoming: IncomingFile, cx: &mut Context<Self>) {
+        let existing_hash = self.existing_local_hash(&incoming.bare_name, cx);
+        let (kind, file_hash) = classify_incoming(
+            &incoming.bytes,
+            incoming.last_sent_hash.as_deref(),
+            existing_hash.as_deref(),
+        );
+        if kind == IncomingKind::BrandNew {
+            match self.write_local_bytes_atomic(&incoming.bare_name, &incoming.bytes, cx) {
+                Ok(()) => {
+                    self.files = self.core.read(cx).list_files().unwrap_or_default();
+                    self.status = format!(
+                        "已接收新文件《{}》（来自 {}）",
+                        incoming.bare_name, incoming.peer_name
+                    )
+                    .into();
+                    self.status_is_error = false;
+                }
+                Err(e) => {
+                    self.status = format!("接收文件保存失败: {e}").into();
+                    self.status_is_error = true;
+                }
+            }
+            cx.notify();
+            return;
+        }
+
+        let identical = file_hash.eq_ignore_ascii_case(existing_hash.as_deref().unwrap_or(""));
+        self.sync_incoming_queue.push_back(SyncPendingIncoming {
+            incoming,
+            kind,
+            existing_hash,
+            identical,
+        });
+        self.pop_next_sync_incoming(cx);
+        cx.notify();
+    }
+
+    fn pop_next_sync_incoming(&mut self, cx: &App) {
+        if self.active_sync_incoming.is_some() {
+            return;
+        }
+        if let Some(item) = self.sync_incoming_queue.pop_front() {
+            let suggested = self.suggested_unique_name(&item.incoming.bare_name, cx);
+            self.pending_sync_rename_set = Some(suggested);
+            self.active_sync_incoming = Some(item);
+            self.confirm_overwrite_warning = false;
+        }
+    }
+
+    fn finish_current_sync_incoming(&mut self, cx: &mut Context<Self>) {
+        self.active_sync_incoming = None;
+        self.confirm_overwrite_warning = false;
+        self.pop_next_sync_incoming(cx);
+        cx.notify();
+    }
+
+    pub fn apply_sync_overwrite_current(&mut self, cx: &mut Context<Self>) {
+        let Some(item) = self.active_sync_incoming.clone() else {
+            return;
+        };
+        let target = item.incoming.bare_name.clone();
+        match self.write_local_bytes_atomic(&target, &item.incoming.bytes, cx) {
+            Ok(()) => {
+                self.files = self.core.read(cx).list_files().unwrap_or_default();
+                // If currently open session is the overwritten file, reload or lock cleanly.
+                let current_open = self.core.read(cx).get_current_file().unwrap_or_default();
+                if self.has_session(cx) && current_open == target {
+                    let pw = self
+                        .core
+                        .read(cx)
+                        .current_session
+                        .as_ref()
+                        .map(|s| s.password.clone());
+                    let reloaded = pw.map(|p| {
+                        self.core.update(cx, |core, _| {
+                            core.open_and_decrypt(&target, &p)
+                                .map_err(|e| e.to_string())
+                        })
+                    });
+                    if matches!(reloaded, Some(Ok(_))) {
+                        rebuild_image_cache(self.core.read(cx), &self.image_cache);
+                        if !self.is_chat_mode(cx) {
+                            let _ = self.load_passage_from_core(0, cx);
+                        } else {
+                            let _ = self.editor.update(cx, |ed, cx| ed.set_source("", cx));
+                        }
+                        self.status = format!("已覆盖更新并重新加载当前笔记本《{target}》").into();
+                    } else {
+                        self.lock_current_file_via_app(cx);
+                        self.status =
+                            format!("文件《{target}》已被同步覆盖（密码已变），已锁定，请重新解锁")
+                                .into();
+                    }
+                } else {
+                    self.status = format!("已覆盖更新《{target}》").into();
+                }
+                self.status_is_error = false;
+            }
+            Err(e) => {
+                self.status = format!("覆盖失败: {e}").into();
+                self.status_is_error = true;
+            }
+        }
+        self.finish_current_sync_incoming(cx);
+    }
+
+    fn lock_current_file_via_app(&mut self, cx: &mut Context<Self>) {
+        self.core.update(cx, |core, cx| {
+            let _ = core.close_file();
+            cx.notify();
+        });
+        self.editor.update(cx, |ed, cx| {
+            ed.set_readonly(true, cx);
+            let _ = ed.set_source("", cx);
+        });
+        rebuild_image_cache(self.core.read(cx), &self.image_cache);
+        self.known_image_count = 0;
+        self.current_passage_id = None;
+        self.gallery_visible = false;
+        self.editing_chat_message_id = None;
+        self.pending_chat_input_clear = true;
+    }
+
+    pub fn apply_sync_rename_current(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        let Some(item) = self.active_sync_incoming.clone() else {
+            return Ok(());
+        };
+        let raw = self.sync_rename_input.read(cx).value().to_string();
+        let clean = raw
+            .trim()
+            .strip_suffix(".safe")
+            .unwrap_or(raw.trim())
+            .to_string();
+        if validate_filename(&clean).is_err() {
+            let msg = "文件名无效（不能含 / 或 ..）".to_string();
+            self.status = msg.clone().into();
+            self.status_is_error = true;
+            cx.notify();
+            return Err(msg);
+        }
+        if self.local_safe_path(&clean, cx).exists() {
+            let msg = "目标文件名已存在，请换一个名称".to_string();
+            self.status = msg.clone().into();
+            self.status_is_error = true;
+            cx.notify();
+            return Err(msg);
+        }
+        self.write_local_bytes_atomic(&clean, &item.incoming.bytes, cx)?;
+        self.files = self.core.read(cx).list_files().unwrap_or_default();
+        self.status = format!("已改名保存为《{clean}》").into();
+        self.status_is_error = false;
+        self.finish_current_sync_incoming(cx);
+        Ok(())
+    }
+
+    pub fn ignore_current_sync_incoming(&mut self, cx: &mut Context<Self>) {
+        self.finish_current_sync_incoming(cx);
+    }
+
+    pub fn apply_sync_settings_inputs(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        let port_text = self.sync_port_input.read(cx).value().to_string();
+        let port: u16 = port_text
+            .trim()
+            .parse()
+            .map_err(|_| "端口需为 1024–65535 之间的整数".to_string())?;
+        if !(1024..=65535).contains(&port) {
+            return Err("端口需为 1024–65535 之间的整数".to_string());
+        }
+        let name = self.sync_name_input.read(cx).value().trim().to_string();
+        if name.is_empty() {
+            return Err("本机名称不能为空".to_string());
+        }
+        self.sync_cfg.port = port;
+        self.sync_cfg.name = name;
+        save_sync_settings_file(&self.sync_settings_file_path, &self.sync_cfg)?;
+
+        if self.sync_engine.is_some() {
+            self.sync_engine = None; // drops old engine cleanly and frees sockets
+            let engine = SyncEngine::start(self.sync_cfg.clone())?;
+            self.sync_engine = Some(engine);
+            self.sync_status = format!("同步设置已保存并重启监听（端口 {port}）").into();
+        } else {
+            self.sync_status = "同步设置已保存".into();
+        }
+        cx.notify();
+        Ok(())
+    }
+
+    pub fn send_local_file_to_peer(
+        &mut self,
+        bare_name: &str,
+        peer_key: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(peer) = self
+            .sync_peers
+            .iter()
+            .find(|p| p.key() == peer_key)
+            .cloned()
+        else {
+            self.sync_status = "请先选择一台目标设备".into();
+            cx.notify();
+            return;
+        };
+        let Some(engine) = self.sync_engine.as_ref() else {
+            self.sync_status = "同步引擎未启动".into();
+            cx.notify();
+            return;
+        };
+        let path = self.local_safe_path(bare_name, cx);
+        let Ok(bytes) = std::fs::read(&path) else {
+            self.sync_status = format!("读取《{bare_name}》失败").into();
+            cx.notify();
+            return;
+        };
+        let sender = engine.sender();
+        let name_for_status = bare_name.to_string();
+        let peer_name = peer.name.clone();
+        self.sync_status = format!("正在发送《{bare_name}》到 {peer_name}…").into();
+        cx.notify();
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let name_for_thread = name_for_status.clone();
+        std::thread::spawn(move || {
+            let _ = done_tx.send(sender.send_file(&peer.ip, peer.port, &name_for_thread, &bytes));
+        });
+
+        cx.spawn(async move |weak, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(40))
+                    .await;
+                if let Ok(res) = done_rx.try_recv() {
+                    let _ = weak.update(cx, |this, cx| {
+                        match res {
+                            Ok(()) => {
+                                this.sync_status =
+                                    format!("已发送《{name_for_status}》到 {peer_name}").into();
+                            }
+                            Err(e) => {
+                                this.sync_status =
+                                    format!("发送《{name_for_status}》失败: {e}").into();
+                            }
+                        }
+                        cx.notify();
+                    });
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn sync_overlay_btn(
+        id: &str,
+        label: &str,
+        bg: gpui::Hsla,
+        fg: gpui::Hsla,
+        _pal: &theme::Palette,
+        on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> gpui::Stateful<gpui::Div> {
+        let sel = id.to_string();
+        div()
+            .id(sel.clone())
+            .px_3()
+            .py_1p5()
+            .rounded(px(6.))
+            .text_size(px(12.))
+            .bg(bg)
+            .text_color(fg)
+            .cursor_pointer()
+            .flex_shrink_0()
+            .hover(move |s| s.opacity(0.88))
+            .debug_selector(move || sel.clone())
+            .child(label.to_string())
+            .on_click(on_click)
+    }
+
     fn icon_button(
         id: impl Into<gpui::ElementId>,
         icon_name: &'static str,
@@ -1474,6 +1942,10 @@ impl Render for SafeWritingView {
             self.title_input.update(cx, |inp, cx| {
                 inp.set_value(t.as_str(), window, cx);
             });
+        }
+        if let Some(t) = self.pending_sync_rename_set.take() {
+            self.sync_rename_input
+                .update(cx, |inp, cx| inp.set_value(t.as_str(), window, cx));
         }
         if self.pending_chat_input_clear {
             self.pending_chat_input_clear = false;
@@ -1664,6 +2136,22 @@ impl Render for SafeWritingView {
             )
         };
 
+        let root = if self.sync_overlay_open {
+            root.child(self.render_sync_overlay(&weak, &pal, cx))
+        } else {
+            root
+        };
+        let root = if self.active_sync_incoming.is_some() {
+            root.child(self.render_sync_incoming_overlay(&weak, &pal, cx))
+        } else {
+            root
+        };
+        let root = if self.confirm_overwrite_warning {
+            root.child(self.render_sync_overwrite_warning(&weak, &pal, cx))
+        } else {
+            root
+        };
+
         window_border().child(root)
     }
 }
@@ -1805,6 +2293,23 @@ impl SafeWritingView {
                                         this.files =
                                             this.core.read(cx).list_files().unwrap_or_default();
                                         cx.notify();
+                                    });
+                                }
+                            }
+                        },
+                    ))
+                    .child(Self::icon_button(
+                        "sidebar-sync",
+                        "share-2",
+                        "局域网同步",
+                        false,
+                        &pal_c,
+                        {
+                            let w = weak.clone();
+                            move |_ev, window, cx| {
+                                if let Some(view) = w.upgrade() {
+                                    view.update(cx, |this, cx| {
+                                        this.toggle_sync_overlay(window, cx)
                                     });
                                 }
                             }
@@ -2765,6 +3270,9 @@ pub fn run(opts: LaunchOptions) -> bool {
                 let cfg_theme = core.get_config().theme;
                 let view = cx.new(|cx| SafeWritingView::new(window, cx, core, config_path));
                 theme::apply_theme(&cfg_theme, cx);
+                if let Err(e) = view.update(cx, |this, cx| this.start_sync_listener(window, cx)) {
+                    eprintln!("sync listener start warning: {e}");
+                }
                 if let Some(fname) = &opts_for_open.filename
                     && !opts_for_open.smoke_test
                     && !opts_for_open.password.is_empty()
@@ -2915,4 +3423,492 @@ pub fn run(opts: LaunchOptions) -> bool {
             }
         });
     ok_flag.load(Ordering::SeqCst)
+}
+
+impl SafeWritingView {
+    fn render_sync_overlay(
+        &mut self,
+        weak: &WeakEntity<SafeWritingView>,
+        pal: &theme::Palette,
+        _cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let status = self.sync_status.clone();
+        let peers = self.sync_peers.clone();
+        let files = self.files.clone();
+        let selected_key = self.selected_sync_peer_key.clone();
+        let cfg_port = self.sync_cfg.port;
+
+        let mut peer_list = div()
+            .id("sync-peer-list")
+            .h(px(140.))
+            .w_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.sync_peers_scroll)
+            .flex()
+            .flex_col()
+            .gap(px(3.));
+
+        if peers.is_empty() {
+            peer_list = peer_list.child(
+                div()
+                    .py_3()
+                    .text_size(px(13.))
+                    .text_color(pal.text_muted)
+                    .child("正在局域网内自动搜索设备…（请确保手机/电脑在同一 Wi-Fi 下已开启同步）"),
+            );
+        }
+        for peer in &peers {
+            let pkey = peer.key();
+            let is_sel = selected_key.as_deref() == Some(pkey.as_str());
+            let w = weak.clone();
+            let peer_sel = format!("sync-peer-{}", pkey);
+            peer_list =
+                peer_list.child(
+                    div()
+                        .id(format!("sync-peer-{}", pkey))
+                        .debug_selector(move || peer_sel.clone())
+                        .px_3()
+                        .py_2()
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .bg(if is_sel { pal.selected_bg } else { pal.bg_card })
+                        .border_1()
+                        .border_color(if is_sel { pal.accent } else { pal.border_faint })
+                        .child(div().text_size(px(13.)).text_color(pal.text_primary).child(
+                            if is_sel {
+                                format!("{}（已选中）", peer.name)
+                            } else {
+                                peer.name.clone()
+                            },
+                        ))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(pal.text_muted)
+                                .child(format!("{}:{}", peer.ip, peer.port)),
+                        )
+                        .on_click(move |_ev, _window, cx| {
+                            if let Some(v) = w.upgrade() {
+                                v.update(cx, |this, cx| {
+                                    this.selected_sync_peer_key = Some(pkey.clone());
+                                    cx.notify();
+                                });
+                            }
+                        }),
+                );
+        }
+
+        let mut send_list = div()
+            .id("sync-send-file-list")
+            .h(px(150.))
+            .w_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.sync_files_scroll)
+            .flex()
+            .flex_col()
+            .gap(px(4.));
+        for f in files {
+            let fname = f.clone();
+            let btn_id = format!("sync-send-file-btn-{fname}");
+            let w = weak.clone();
+            send_list = send_list.child(
+                div()
+                    .px_3()
+                    .py_1p5()
+                    .rounded(px(6.))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .bg(pal.bg_card)
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .text_color(pal.text_primary)
+                            .child(f.clone()),
+                    )
+                    .child(Self::sync_overlay_btn(
+                        btn_id.as_str(),
+                        "发送到选中设备",
+                        pal.accent,
+                        pal.accent_text,
+                        pal,
+                        move |_ev, _window, cx| {
+                            if let Some(v) = w.upgrade() {
+                                v.update(cx, |this, cx| {
+                                    let sel = this.selected_sync_peer_key.clone();
+                                    if let Some(key) = sel {
+                                        this.send_local_file_to_peer(&fname, &key, cx);
+                                    } else {
+                                        this.sync_status = "请先在上方点击选择一台目标设备".into();
+                                        cx.notify();
+                                    }
+                                });
+                            }
+                        },
+                    )),
+            );
+        }
+
+        div()
+            .id("sync-overlay-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(gpui::rgba(0x00000077))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .w(px(700.))
+                    .h(px(600.))
+                    .rounded(px(12.))
+                    .bg(pal.bg_modal)
+                    .border_1()
+                    .border_color(pal.border_faint)
+                    .p_4()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .child(div().text_base().child("局域网文件同步"))
+                            .child(Self::sync_overlay_btn(
+                                "sync-close-btn",
+                                "关闭",
+                                pal.hover_bg,
+                                pal.text_primary,
+                                pal,
+                                {
+                                    let w = weak.clone();
+                                    move |_ev, _window, cx| {
+                                        if let Some(v) = w.upgrade() {
+                                            v.update(cx, |this, cx| {
+                                                this.sync_overlay_open = false;
+                                                cx.notify();
+                                            });
+                                        }
+                                    }
+                                },
+                            )),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .gap_2()
+                            .flex_wrap()
+                            .child(div().text_size(px(12.)).text_color(pal.text_muted).child("端口"))
+                            .child(div().w(px(105.)).child(Input::new(&self.sync_port_input)))
+                            .child(div().text_size(px(12.)).text_color(pal.text_muted).child("本机名称"))
+                            .child(div().w(px(170.)).child(Input::new(&self.sync_name_input)))
+                            .child(Self::sync_overlay_btn(
+                                "sync-save-settings-btn",
+                                "保存设置",
+                                pal.accent,
+                                pal.accent_text,
+                                pal,
+                                {
+                                    let w = weak.clone();
+                                    move |_ev, _window, cx| {
+                                        if let Some(v) = w.upgrade() {
+                                            v.update(cx, |this, cx| {
+                                                if let Err(e) = this.apply_sync_settings_inputs(cx) {
+                                                    this.sync_status = e.into();
+                                                    cx.notify();
+                                                }
+                                            });
+                                        }
+                                    }
+                                },
+                            )),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .px_2()
+                            .py_1p5()
+                            .rounded(px(6.))
+                            .id("sync-status-banner")
+                            .debug_selector(|| "sync-status-banner".to_string())
+                            .bg(pal.bg_card)
+                            .text_size(px(12.))
+                            .text_color(pal.text_primary)
+                            .child(status),
+                    )
+                    .child(div().text_size(px(13.)).child(format!("自动发现的设备（{}）", self.sync_peers.len())))
+                    .child(peer_list)
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(pal.text_primary)
+                            .child(match self
+                                .selected_sync_peer_key
+                                .as_deref()
+                                .and_then(|k| peers.iter().find(|p| p.key() == k))
+                            {
+                                Some(p) => format!("当前发送目标：{}（{}:{}）", p.name, p.ip, p.port),
+                                None => "当前发送目标：未选择（请先点击上方一台设备）".to_string(),
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(pal.text_muted)
+                            .child("本地 .safe 文件（点右侧按钮发送到当前选中的目标设备）"),
+                    )
+                    .child(send_list)
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(pal.text_muted)
+                            .child(format!(
+                                "默认端口 {} · 固定 UDP 发现端口 47392 · 同名文件接收支持哈希更新比对 / 改名 / 警告后覆盖",
+                                if cfg_port > 0 { cfg_port } else { DEFAULT_SYNC_PORT }
+                            )),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_sync_incoming_overlay(
+        &mut self,
+        weak: &WeakEntity<SafeWritingView>,
+        pal: &theme::Palette,
+        _cx: &Context<Self>,
+    ) -> gpui::AnyElement {
+        let Some(item) = self.active_sync_incoming.clone() else {
+            return div().into_any_element();
+        };
+        let is_clean = item.kind == IncomingKind::CleanUpdate;
+        let name = item.incoming.bare_name.clone();
+        let peer = item.incoming.peer_name.clone();
+
+        let desc = if is_clean {
+            if item.identical {
+                "哈希比对一致：上次接收后本机文件未改动，发送端文件与当前内容一致。".to_string()
+            } else {
+                format!(
+                    "哈希比对通过：本机文件与上次接收时一致（未改动），这是来自「{peer}」的更新。点击「直接覆盖」即可。"
+                )
+            }
+        } else {
+            format!(
+                "本机已存在同名文件《{name}》，且与上次同步哈希记录不一致（本地可能有独立修改）。可改名保存保留两份，或确认警告后覆盖。"
+            )
+        };
+
+        div()
+            .id("sync-incoming-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(gpui::rgba(0x00000088))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .w(px(560.))
+                    .rounded(px(12.))
+                    .bg(pal.bg_modal)
+                    .border_1()
+                    .border_color(if is_clean { pal.accent } else { pal.danger })
+                    .p_4()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(div().text_base().child(if is_clean {
+                        format!("这是对《{name}》的更新")
+                    } else {
+                        format!("收到同名文件《{name}》")
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(pal.text_muted)
+                            .child(format!("来自设备：{peer}")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .text_color(if is_clean { pal.success } else { pal.danger })
+                            .child(desc),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(pal.text_muted)
+                                    .child("新文件名:"),
+                            )
+                            .child(div().w(px(280.)).child(Input::new(&self.sync_rename_input))),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .justify_end()
+                            .gap_2()
+                            .child(Self::sync_overlay_btn(
+                                "sync-ignore-incoming-btn",
+                                "忽略",
+                                pal.hover_bg,
+                                pal.text_primary,
+                                pal,
+                                {
+                                    let w = weak.clone();
+                                    move |_ev, _window, cx| {
+                                        if let Some(v) = w.upgrade() {
+                                            v.update(cx, |this, cx| {
+                                                this.ignore_current_sync_incoming(cx)
+                                            });
+                                        }
+                                    }
+                                },
+                            ))
+                            .child(Self::sync_overlay_btn(
+                                "sync-rename-incoming-btn",
+                                "改名保存",
+                                pal.hover_bg,
+                                pal.text_primary,
+                                pal,
+                                {
+                                    let w = weak.clone();
+                                    move |_ev, _window, cx| {
+                                        if let Some(v) = w.upgrade() {
+                                            v.update(cx, |this, cx| {
+                                                let _ = this.apply_sync_rename_current(cx);
+                                            });
+                                        }
+                                    }
+                                },
+                            ))
+                            .child(if is_clean {
+                                Self::sync_overlay_btn(
+                                    "sync-direct-overwrite-btn",
+                                    "直接覆盖",
+                                    pal.accent,
+                                    pal.accent_text,
+                                    pal,
+                                    {
+                                        let w = weak.clone();
+                                        move |_ev, _window, cx| {
+                                            if let Some(v) = w.upgrade() {
+                                                v.update(cx, |this, cx| {
+                                                    this.apply_sync_overwrite_current(cx)
+                                                });
+                                            }
+                                        }
+                                    },
+                                )
+                            } else {
+                                Self::sync_overlay_btn(
+                                    "sync-conflict-overwrite-btn",
+                                    "覆盖已有文件（警告）",
+                                    pal.danger,
+                                    gpui::white(),
+                                    pal,
+                                    {
+                                        let w = weak.clone();
+                                        move |_ev, _window, cx| {
+                                            if let Some(v) = w.upgrade() {
+                                                v.update(cx, |this, cx| {
+                                                    this.confirm_overwrite_warning = true;
+                                                    cx.notify();
+                                                });
+                                            }
+                                        }
+                                    },
+                                )
+                            }),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_sync_overwrite_warning(
+        &self,
+        weak: &WeakEntity<SafeWritingView>,
+        pal: &theme::Palette,
+        _cx: &Context<Self>,
+    ) -> gpui::AnyElement {
+        let name = self
+            .active_sync_incoming
+            .as_ref()
+            .map(|i| i.incoming.bare_name.clone())
+            .unwrap_or_default();
+        div()
+            .id("sync-overwrite-warning-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(gpui::rgba(0x00000099))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .w(px(470.))
+                    .rounded(px(12.))
+                    .bg(pal.bg_modal)
+                    .border_1()
+                    .border_color(pal.danger)
+                    .p_4()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .child(div().text_base().text_color(pal.danger).child("警告：覆盖已有文件"))
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .text_color(pal.text_primary)
+                            .child(format!("确定要覆盖《{name}》吗？覆盖后本地同名文件当前内容将被永久替换，不可恢复！")),
+                    )
+                    .child(
+                        h_flex()
+                            .justify_end()
+                            .gap_2()
+                            .child(Self::sync_overlay_btn(
+                                "sync-cancel-overwrite-warn",
+                                "取消",
+                                pal.hover_bg,
+                                pal.text_primary,
+                                pal,
+                                {
+                                    let w = weak.clone();
+                                    move |_ev, _window, cx| {
+                                        if let Some(v) = w.upgrade() {
+                                            v.update(cx, |this, cx| {
+                                                this.confirm_overwrite_warning = false;
+                                                cx.notify();
+                                            });
+                                        }
+                                    }
+                                },
+                            ))
+                            .child(Self::sync_overlay_btn(
+                                "sync-confirm-overwrite-warn",
+                                "确认覆盖（不可恢复）",
+                                pal.danger,
+                                gpui::white(),
+                                pal,
+                                {
+                                    let w = weak.clone();
+                                    move |_ev, _window, cx| {
+                                        if let Some(v) = w.upgrade() {
+                                            v.update(cx, |this, cx| this.apply_sync_overwrite_current(cx));
+                                        }
+                                    }
+                                },
+                            )),
+                    ),
+            )
+            .into_any_element()
+    }
 }

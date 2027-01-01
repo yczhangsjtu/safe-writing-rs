@@ -26,7 +26,10 @@ fn mode_hidden_in_ciphertext_and_existing_files_default_to_article() {
     for name in ["chatbook", "articlebook", "oldbook"] {
         let raw = fs::read_to_string(dir.join(format!("{name}.safe"))).unwrap();
         assert_eq!(raw.lines().count(), 3, "three-line ciphertext for {name}");
-        assert!(!raw.contains("CHAT"), "no plaintext mode marker in ciphertext");
+        assert!(
+            !raw.contains("CHAT"),
+            "no plaintext mode marker in ciphertext"
+        );
     }
 
     let mut opener = make_core(dir);
@@ -38,7 +41,10 @@ fn mode_hidden_in_ciphertext_and_existing_files_default_to_article() {
     assert_eq!(opener.get_file_mode(), FileMode::Article);
 
     assert!(opener.open_and_decrypt("chatbook", "wrong-pw").is_err());
-    assert!(core.create_file_with_mode("chatbook", "pw2", FileMode::Chat).is_err());
+    assert!(
+        core.create_file_with_mode("chatbook", "pw2", FileMode::Chat)
+            .is_err()
+    );
 
     // Direct PlainText decrypt sees mode only after decryption.
     let raw = fs::read_to_string(dir.join("chatbook.safe")).unwrap();
@@ -84,7 +90,9 @@ fn chat_messages_full_lifecycle_and_password_change() {
     assert_eq!(loaded[1].content, "第二行\n\n# 标题\n- 列表项");
 
     // Edit keeps id & timestamp, delete removes by id.
-    fresh.update_chat_message(m2.id, "**已编辑** 的新内容").unwrap();
+    fresh
+        .update_chat_message(m2.id, "**已编辑** 的新内容")
+        .unwrap();
     let after_edit = fresh.get_chat_messages().unwrap();
     assert_eq!(after_edit[1].id, m2.id);
     assert_eq!(after_edit[1].timestamp, m2.timestamp);
@@ -101,7 +109,10 @@ fn chat_messages_full_lifecycle_and_password_change() {
     assert_eq!(fresh.get_file_mode(), FileMode::Chat);
     let msgs = fresh.get_chat_messages().unwrap();
     assert_eq!(msgs.len(), 3);
-    assert_eq!(msgs.iter().map(|m| &m.content).collect::<Vec<_>>(), vec![&m1.content, "**已编辑** 的新内容", "补发的新消息"]);
+    assert_eq!(
+        msgs.iter().map(|m| &m.content).collect::<Vec<_>>(),
+        vec![&m1.content, "**已编辑** 的新内容", "补发的新消息"]
+    );
 
     // Reopen in a fresh AppCore to verify persisted next_id avoids id reuse after deletions.
     fresh.encrypt_and_save().unwrap();
@@ -126,12 +137,17 @@ fn chat_messages_full_lifecycle_and_password_change() {
 #[test]
 fn article_default_and_chat_wire_roundtrip_direct() {
     use crate::data_structures::ChatMessage;
-    let msgs = vec![
-        ChatMessage { id: 7, timestamp: 1700000000, content: "带🙂 emoji 与中文以及 - 分隔符 | 竖线".to_string() },
-    ];
+    let msgs = vec![ChatMessage {
+        id: 7,
+        timestamp: 1700000000,
+        content: "带🙂 emoji 与中文以及 - 分隔符 | 竖线".to_string(),
+    }];
     let chat_pt = PlainText::new_chat(8, msgs.clone());
     let encoded = chat_pt.encode();
-    assert!(encoded.iter().all(|b| b.is_ascii()), "chat encoded payload is pure ASCII so 0x88 separator never collides");
+    assert!(
+        encoded.iter().all(|b| b.is_ascii()),
+        "chat encoded payload is pure ASCII so 0x88 separator never collides"
+    );
     let enc = chat_pt.encrypt("pw");
     assert_eq!(enc.lines().count(), 3);
     let dec = PlainText::decrypt("pw", &enc).unwrap();
@@ -139,7 +155,11 @@ fn article_default_and_chat_wire_roundtrip_direct() {
     assert_eq!(dec.chat_messages, msgs);
     assert_eq!(dec.next_id, 8);
 
-    let art_pt = PlainText::from_passages(vec![crate::data_structures::Passage::new(0, "T".into(), "C".into())]);
+    let art_pt = PlainText::from_passages(vec![crate::data_structures::Passage::new(
+        0,
+        "T".into(),
+        "C".into(),
+    )]);
     let art_dec = PlainText::decrypt("pw", &art_pt.encrypt("pw")).unwrap();
     assert_eq!(art_dec.mode, FileMode::Article);
     assert!(art_dec.chat_messages.is_empty());
