@@ -2262,3 +2262,198 @@ fn linux_desktop_entry_installs_icon_and_preserves_mtime() {
         .unwrap();
     assert_eq!(mtime1, mtime2);
 }
+
+#[gpui::test]
+fn drag_reorder_shows_target_indicator_and_drops_at_indicated_slot(cx: &mut TestAppContext) {
+    init_test_app(cx);
+    let tmp = tempfile::tempdir().unwrap();
+    let (core, config_path) = make_session_core(tmp.path(), false);
+    let (view, vcx) = mount_root(cx, core, config_path);
+    draw(vcx);
+
+    vcx.update(|_, cx| {
+        view.update(cx, |this, cx| {
+            this.create_passage("章B", cx).unwrap();
+            this.create_passage("章C", cx).unwrap();
+            this.create_passage("章D", cx).unwrap();
+            this.create_passage("章E", cx).unwrap();
+        });
+    });
+    draw(vcx);
+
+    let orig_titles: Vec<String> = vcx.update(|_, cx| {
+        view.read(cx)
+            .core
+            .read(cx)
+            .get_passages()
+            .unwrap()
+            .into_iter()
+            .map(|p| p.title)
+            .collect()
+    });
+    assert_eq!(orig_titles.len(), 5);
+
+    let move_drag = |vcx: &mut VisualTestContext, pos: gpui::Point<gpui::Pixels>| {
+        vcx.simulate_mouse_move(pos, gpui::MouseButton::Left, Default::default());
+        vcx.simulate_mouse_move(
+            gpui::point(pos.x + gpui::px(0.5), pos.y),
+            gpui::MouseButton::Left,
+            Default::default(),
+        );
+    };
+    let row_bounds = |vcx: &mut VisualTestContext, i: usize| -> gpui::Bounds<gpui::Pixels> {
+        let key: &'static str = Box::leak(format!("passage-row-{i}").into_boxed_str());
+        vcx.debug_bounds(key).unwrap()
+    };
+
+    // 1) Drag row 0 to lower half of row 2 (insertion slot 3 -> before original row 3).
+    let r0 = row_bounds(vcx, 0);
+    let r2 = row_bounds(vcx, 2);
+    let start = gpui::point(
+        r0.origin.x + gpui::px(40.),
+        r0.origin.y + r0.size.height / 2.,
+    );
+    let target_lower = gpui::point(
+        r2.origin.x + gpui::px(40.),
+        r2.origin.y + r2.size.height * 0.75,
+    );
+    vcx.simulate_mouse_down(start, gpui::MouseButton::Left, Default::default());
+    move_drag(vcx, target_lower);
+    draw(vcx);
+
+    vcx.update(|_, cx| {
+        assert!(cx.has_active_drag(), "drag should be active while moving");
+        assert_eq!(view.read(cx).drag_insert_slot, Some(3));
+    });
+    let bar = vcx
+        .debug_bounds("passage-drop-indicator")
+        .expect("insertion line visible during drag");
+    let r2_bottom = r2.origin.y + r2.size.height;
+    assert!(
+        (bar.origin.y.as_f32() - r2_bottom.as_f32()).abs() < 5.0,
+        "indicator line sits at bottom edge of row 2: bar.y={:?} row2.bottom={:?}",
+        bar.origin.y,
+        r2_bottom
+    );
+
+    // 2) Move to upper half of row 2 -> insertion slot 2 (top edge of row 2), drop there.
+    let target_upper = gpui::point(
+        r2.origin.x + gpui::px(40.),
+        r2.origin.y + r2.size.height * 0.25,
+    );
+    move_drag(vcx, target_upper);
+    draw(vcx);
+    vcx.update(|_, cx| assert_eq!(view.read(cx).drag_insert_slot, Some(2)));
+    let bar2 = vcx
+        .debug_bounds("passage-drop-indicator")
+        .expect("insertion line still visible");
+    assert!(
+        (bar2.origin.y.as_f32() - r2.origin.y.as_f32()).abs() < 5.0,
+        "indicator line moves to top edge of row 2"
+    );
+
+    vcx.simulate_mouse_up(target_upper, gpui::MouseButton::Left, Default::default());
+    draw(vcx);
+
+    let after_titles: Vec<String> = vcx.update(|_, cx| {
+        assert!(!cx.has_active_drag());
+        assert_eq!(view.read(cx).drag_insert_slot, None);
+        view.read(cx)
+            .core
+            .read(cx)
+            .get_passages()
+            .unwrap()
+            .into_iter()
+            .map(|p| p.title)
+            .collect()
+    });
+    assert_eq!(
+        after_titles,
+        vec![
+            orig_titles[1].clone(),
+            orig_titles[0].clone(),
+            orig_titles[2].clone(),
+            orig_titles[3].clone(),
+            orig_titles[4].clone(),
+        ]
+    );
+    assert!(vcx.debug_bounds("passage-drop-indicator").is_none());
+
+    // 3) Drag current row 0 below last row -> moves to very end.
+    draw(vcx);
+    let r0b = row_bounds(vcx, 0);
+    let r4 = row_bounds(vcx, 4);
+    let start_b = gpui::point(
+        r0b.origin.x + gpui::px(40.),
+        r0b.origin.y + r0b.size.height / 2.,
+    );
+    let target_bottom = gpui::point(
+        r4.origin.x + gpui::px(40.),
+        r4.origin.y + r4.size.height * 0.85,
+    );
+    vcx.simulate_mouse_down(start_b, gpui::MouseButton::Left, Default::default());
+    move_drag(vcx, target_bottom);
+    draw(vcx);
+    vcx.update(|_, cx| assert_eq!(view.read(cx).drag_insert_slot, Some(5)));
+    let bar3 = vcx
+        .debug_bounds("passage-drop-indicator")
+        .expect("bottom insertion line visible");
+    let r4_bottom = r4.origin.y + r4.size.height;
+    assert!((bar3.origin.y.as_f32() - r4_bottom.as_f32()).abs() < 5.0);
+    vcx.simulate_mouse_up(target_bottom, gpui::MouseButton::Left, Default::default());
+    draw(vcx);
+    let end_titles: Vec<String> = vcx.update(|_, cx| {
+        view.read(cx)
+            .core
+            .read(cx)
+            .get_passages()
+            .unwrap()
+            .into_iter()
+            .map(|p| p.title)
+            .collect()
+    });
+    assert_eq!(
+        end_titles,
+        vec![
+            after_titles[1].clone(),
+            after_titles[2].clone(),
+            after_titles[3].clone(),
+            after_titles[4].clone(),
+            after_titles[0].clone(),
+        ]
+    );
+
+    // 4) Cancel drag by releasing outside list -> order unchanged, indicator cleared.
+    let r0c = row_bounds(vcx, 0);
+    let r2c = row_bounds(vcx, 2);
+    let start_c = gpui::point(
+        r0c.origin.x + gpui::px(40.),
+        r0c.origin.y + r0c.size.height / 2.,
+    );
+    let hover_c = gpui::point(
+        r2c.origin.x + gpui::px(40.),
+        r2c.origin.y + r2c.size.height / 2.,
+    );
+    vcx.simulate_mouse_down(start_c, gpui::MouseButton::Left, Default::default());
+    move_drag(vcx, hover_c);
+    draw(vcx);
+    assert!(vcx.debug_bounds("passage-drop-indicator").is_some());
+    let outside = gpui::point(gpui::px(700.), gpui::px(420.));
+    vcx.simulate_mouse_move(outside, gpui::MouseButton::Left, Default::default());
+    vcx.simulate_mouse_up(outside, gpui::MouseButton::Left, Default::default());
+    draw(vcx);
+    let cancelled_titles: Vec<String> = vcx.update(|_, cx| {
+        assert!(!cx.has_active_drag());
+        assert_eq!(view.read(cx).drag_insert_slot, None);
+        view.read(cx)
+            .core
+            .read(cx)
+            .get_passages()
+            .unwrap()
+            .into_iter()
+            .map(|p| p.title)
+            .collect()
+    });
+    assert_eq!(cancelled_titles, end_titles);
+    assert!(vcx.debug_bounds("passage-drop-indicator").is_none());
+}

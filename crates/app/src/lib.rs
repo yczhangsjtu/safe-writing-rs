@@ -247,6 +247,7 @@ pub struct SafeWritingView {
     pub gallery_visible: bool,
     passage_menu_open: Option<usize>,
     passage_menu_open_up: bool,
+    pub drag_insert_slot: Option<usize>,
     pub import_passages_open: bool,
     import_step: ImportPassagesStep,
     import_candidates: Vec<String>,
@@ -403,6 +404,7 @@ impl SafeWritingView {
             pending_title_set: None,
             gallery_visible: false,
             passage_menu_open: None,
+            drag_insert_slot: None,
             passage_menu_open_up: false,
             import_passages_open: false,
             import_step: ImportPassagesStep::ChooseFile,
@@ -1395,8 +1397,25 @@ impl SafeWritingView {
     }
 
     pub fn move_passage_drag(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
-        if from == to {
-            return;
+        self.drag_insert_slot = None;
+        let num = self
+            .core
+            .read(cx)
+            .get_passages()
+            .map(|p| p.len())
+            .unwrap_or(0);
+        if num > 0 && from < num && to <= num {
+            let dest = if to == num {
+                num - 1
+            } else if from < to {
+                to - 1
+            } else {
+                to
+            };
+            if from == to || dest == from {
+                cx.notify();
+                return;
+            }
         }
         let res = self.core.update(cx, |core, _cx| {
             core.move_passage(from, to).map_err(|e| e.to_string())
@@ -2519,6 +2538,9 @@ impl SafeWritingView {
         pal: &theme::Palette,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
+        if !cx.has_active_drag() {
+            self.drag_insert_slot = None;
+        }
         let passages = self.core.read(cx).get_passages().unwrap_or_default();
         let num_images = self.core.read(cx).images().map(|i| i.len()).unwrap_or(0);
         let dirty = self.is_dirty(cx);
@@ -2551,6 +2573,7 @@ impl SafeWritingView {
 
             let mut row = div()
                 .id(format!("passage-row-{idx}"))
+                .debug_selector(move || format!("passage-row-{idx}"))
                 .relative()
                 .w_full()
                 .px_2()
@@ -2664,6 +2687,28 @@ impl SafeWritingView {
                 row = row.child(menu_box);
             }
 
+            let show_top_line = self.drag_insert_slot == Some(idx);
+            let show_bottom_line =
+                idx + 1 == num_passages && self.drag_insert_slot == Some(num_passages);
+            if show_top_line || show_bottom_line {
+                let mut bar = div()
+                    .id("passage-drop-indicator")
+                    .debug_selector(|| "passage-drop-indicator".to_string())
+                    .absolute()
+                    .left(px(6.))
+                    .right(px(6.))
+                    .h(px(3.))
+                    .rounded(px(1.5))
+                    .bg(pal.accent);
+                bar = if show_bottom_line {
+                    bar.bottom(px(-2.))
+                } else {
+                    bar.top(px(-2.))
+                };
+                row = row.child(bar);
+            }
+
+            let weak_drag_move = weak.clone();
             let weak_drag_drop = weak.clone();
             row = row
                 .on_drag(
@@ -2676,11 +2721,29 @@ impl SafeWritingView {
                         cx.new(|_| PassageDragGhost { title: t })
                     },
                 )
+                .on_drag_move::<PassageDragData>(move |ev, _window, cx| {
+                    if !ev.bounds.contains(&ev.event.position) {
+                        return;
+                    }
+                    let top = ev.bounds.origin.y.as_f32();
+                    let h = ev.bounds.size.height.as_f32();
+                    let y = ev.event.position.y.as_f32();
+                    let slot = if y < top + h * 0.5 { idx } else { idx + 1 };
+                    if let Some(view) = weak_drag_move.upgrade() {
+                        view.update(cx, |this, cx| {
+                            if this.drag_insert_slot != Some(slot) {
+                                this.drag_insert_slot = Some(slot);
+                                cx.notify();
+                            }
+                        });
+                    }
+                })
                 .on_drop::<PassageDragData>(move |data: &PassageDragData, _window, cx| {
                     if let Some(view) = weak_drag_drop.upgrade() {
                         let from = data.from_index;
                         view.update(cx, |this, cx| {
-                            this.move_passage_drag(from, idx, cx);
+                            let to = this.drag_insert_slot.unwrap_or(idx);
+                            this.move_passage_drag(from, to, cx);
                         });
                     }
                 });
@@ -2689,16 +2752,31 @@ impl SafeWritingView {
 
         if has_regular {
             let weak_bottom = weak.clone();
+            let weak_bottom_move = weak.clone();
             list = list.child(
                 div()
                     .id("passage-drop-bottom")
                     .h(px(12.))
                     .w_full()
+                    .on_drag_move::<PassageDragData>(move |ev, _window, cx| {
+                        if !ev.bounds.contains(&ev.event.position) {
+                            return;
+                        }
+                        if let Some(view) = weak_bottom_move.upgrade() {
+                            view.update(cx, |this, cx| {
+                                if this.drag_insert_slot != Some(num_passages) {
+                                    this.drag_insert_slot = Some(num_passages);
+                                    cx.notify();
+                                }
+                            });
+                        }
+                    })
                     .on_drop::<PassageDragData>(move |data: &PassageDragData, _window, cx| {
                         if let Some(view) = weak_bottom.upgrade() {
                             let from = data.from_index;
                             view.update(cx, |this, cx| {
-                                this.move_passage_drag(from, num_passages, cx);
+                                let to = this.drag_insert_slot.unwrap_or(num_passages);
+                                this.move_passage_drag(from, to, cx);
                             });
                         }
                     }),
