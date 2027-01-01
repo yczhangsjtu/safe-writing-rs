@@ -17,7 +17,7 @@ use std::{
     time::Duration,
 };
 
-use chrono::Local;
+use chrono::{Local, TimeZone};
 use gpui::{
     App, AppContext as _, Bounds, ClickEvent, ClipboardEntry, ClipboardItem, Context, Entity,
     ExternalPaths, FocusHandle, Focusable, InteractiveElement as _, IntoElement, KeyBinding,
@@ -25,11 +25,12 @@ use gpui::{
     Styled, Subscription, TaskExt as _, WeakEntity, Window, WindowBounds, actions, div, point, px,
     size,
 };
+use gpui_kit::base::TextView;
 use gpui_kit::component::{
     Icon, Sizable as _, TitleBar,
     button::{Button, ButtonVariants as _},
     h_flex,
-    input::{Input, InputEvent, InputState},
+    input::{Input, InputEvent, InputState, Textarea, TextareaState},
     resizable::{ResizableState, h_resizable, resizable_panel},
     tooltip::Tooltip,
     window_border,
@@ -37,7 +38,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use markdown_editor::{BlockEditor, BlockEditorEvent, BlockEditorState, ClipboardPolicy};
 use safe_writing_core::{
-    AppCore,
+    AppCore, ChatMessage, FileMode,
     config::{self, Config},
     core::ConfigUpdate,
 };
@@ -190,6 +191,14 @@ pub struct SafeWritingView {
     pub config_path: PathBuf,
     pub editor: Entity<BlockEditorState>,
     pub title_input: Entity<InputState>,
+    pub chat_input: Entity<TextareaState>,
+    pub chat_edit_input: Entity<TextareaState>,
+    pub chat_scroll: ScrollHandle,
+    pub editing_chat_message_id: Option<usize>,
+    pub confirm_delete_chat_id: Option<usize>,
+    pending_chat_input_clear: bool,
+    pending_chat_edit_set: Option<String>,
+    pending_chat_scroll_bottom: bool,
     pub scroll: ScrollHandle,
     pub image_cache: ImageCache,
     fallback_image: Arc<gpui::Image>,
@@ -259,6 +268,21 @@ impl SafeWritingView {
                 .placeholder("Untitled")
                 .default_value(initial_title)
         });
+        let chat_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("Type a message... (Enter to send, Shift+Enter for newline)")
+                .rows(2)
+                .auto_grow(2, 6)
+                .submit_on_enter(true)
+        });
+        let chat_edit_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("Edit message...")
+                .rows(3)
+                .auto_grow(2, 12)
+        });
+        let chat_scroll = ScrollHandle::new();
+        let is_initial_chat = has_session && core.get_file_mode() == FileMode::Chat;
 
         let core_entity = cx.new(|_| core);
         core_entity.update(cx, |c, _| {
@@ -272,6 +296,14 @@ impl SafeWritingView {
             config_path,
             editor: editor.clone(),
             title_input: title_input.clone(),
+            chat_input: chat_input.clone(),
+            chat_edit_input: chat_edit_input.clone(),
+            chat_scroll: chat_scroll.clone(),
+            editing_chat_message_id: None,
+            confirm_delete_chat_id: None,
+            pending_chat_input_clear: true,
+            pending_chat_edit_set: None,
+            pending_chat_scroll_bottom: is_initial_chat,
             scroll,
             image_cache,
             fallback_image: fallback_image(),
@@ -333,6 +365,17 @@ impl SafeWritingView {
             },
         );
         this._subscriptions.push(title_sub);
+
+        let chat_sub = cx.subscribe_in(
+            &chat_input,
+            window,
+            |this, _input, ev: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { shift: false, .. } = ev {
+                    this.send_chat_from_input(window, cx);
+                }
+            },
+        );
+        this._subscriptions.push(chat_sub);
 
         let core_sub = cx.observe(&this.core, |this, core_ent, cx| {
             this.on_core_observed(core_ent, cx);
@@ -542,6 +585,23 @@ impl SafeWritingView {
         if !self.has_session(cx) {
             return Err("No file open".to_string());
         }
+        if self.is_chat_mode(cx) {
+            let res = self.core.update(cx, |core, _cx| {
+                core.encrypt_and_save().map_err(|e| e.to_string())
+            });
+            match &res {
+                Ok(()) => {
+                    self.status = "Saved".into();
+                    self.status_is_error = false;
+                }
+                Err(e) => {
+                    self.status = format!("Save failed: {e}").into();
+                    self.status_is_error = true;
+                }
+            }
+            cx.notify();
+            return res;
+        }
         if !self.gallery_visible {
             let markdown = self.editor.read(cx).source();
             let idx = self.passage_index;
@@ -583,6 +643,9 @@ impl SafeWritingView {
         self.passage_menu_open = None;
         self.gallery_view = None;
         self.gallery_sub = None;
+        self.editing_chat_message_id = None;
+        self.confirm_delete_chat_id = None;
+        self.pending_chat_input_clear = true;
         self.status = SharedString::default();
         self.status_is_error = false;
         let _ = window;
@@ -762,6 +825,7 @@ impl SafeWritingView {
                 .map_err(|e| format!("Failed to change password: {e}"))?;
         }
 
+        let mode = candidate.get_file_mode();
         self.core.update(cx, |core, cx| {
             core.current_session = candidate.current_session.take();
             cx.notify();
@@ -773,15 +837,44 @@ impl SafeWritingView {
         self.gallery_view = None;
         self.gallery_sub = None;
         self.gallery_visible = false;
+        self.passage_menu_open = None;
+        self.editing_chat_message_id = None;
+        self.confirm_delete_chat_id = None;
+        self.pending_chat_input_clear = true;
+        self.pending_chat_edit_set = None;
+        self.status = SharedString::default();
+        self.status_is_error = false;
 
-        let passages = self.core.read(cx).get_passages().unwrap_or_default();
-        let idx = 0;
-        if passages.is_empty() {
+        if mode == FileMode::Chat {
+            self.passage_index = 0;
+            self.current_passage_id = None;
+            self.editor.update(cx, |ed, cx| {
+                ed.set_readonly(true, cx);
+                let _ = ed.set_source("", cx);
+            });
+            self.pending_title_set = Some(String::new());
+            self.pending_chat_scroll_bottom = true;
+            self.chat_scroll.scroll_to_bottom();
+            cx.notify();
+            return Ok(());
+        }
+
+        self.editor.update(cx, |ed, cx| {
+            if ed.is_readonly() {
+                ed.set_readonly(false, cx);
+            }
+        });
+        if self
+            .core
+            .read(cx)
+            .get_passages()
+            .map(|p| p.is_empty())
+            .unwrap_or(true)
+        {
             self.create_passage("New Passage", cx)?;
         } else {
-            self.load_passage_from_core(idx, cx)?;
+            self.load_passage_from_core(0, cx)?;
         }
-        self.status = SharedString::default();
         cx.notify();
         Ok(())
     }
@@ -792,6 +885,16 @@ impl SafeWritingView {
         password: &str,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
+        self.create_and_open_file_with_mode(filename, password, FileMode::Article, cx)
+    }
+
+    pub fn create_and_open_file_with_mode(
+        &mut self,
+        filename: &str,
+        password: &str,
+        mode: FileMode,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
         let clean_name = filename
             .trim()
             .strip_suffix(".safe")
@@ -799,7 +902,7 @@ impl SafeWritingView {
             .to_string();
         self.core
             .read(cx)
-            .create_file(&clean_name, password)
+            .create_file_with_mode(&clean_name, password, mode)
             .map_err(|e| e.to_string())?;
         self.files = self.core.read(cx).list_files().unwrap_or_default();
         self.open_file_with_password(&clean_name, password, None, cx)
@@ -908,17 +1011,21 @@ impl SafeWritingView {
     ) {
         let weak = cx.entity().downgrade();
         let name_owned = name.to_string();
-        dialogs::open_password_prompt(
+        dialogs::open_new_file_password_prompt(
             window,
             cx,
-            PasswordPromptMode::NewFile,
             name,
-            move |password, _opt, window, cx| {
+            move |password, mode, window, cx| {
                 if let Some(view) = weak.upgrade() {
                     view.update(cx, |this, cx| {
-                        this.create_and_open_file(&name_owned, &password, cx)?;
-                        let fh = this.editor.read(cx).focus_handle(cx);
-                        window.focus(&fh, cx);
+                        this.create_and_open_file_with_mode(&name_owned, &password, mode, cx)?;
+                        if mode == FileMode::Chat {
+                            let fh = this.chat_input.focus_handle(cx);
+                            window.focus(&fh, cx);
+                        } else {
+                            let fh = this.editor.read(cx).focus_handle(cx);
+                            window.focus(&fh, cx);
+                        }
                         Ok(())
                     })
                 } else {
@@ -946,6 +1053,121 @@ impl SafeWritingView {
                 }
             },
         );
+    }
+
+    pub fn is_chat_mode(&self, cx: &App) -> bool {
+        self.has_session(cx) && self.core.read(cx).get_file_mode() == FileMode::Chat
+    }
+
+    pub fn chat_messages(&self, cx: &App) -> Vec<ChatMessage> {
+        self.core.read(cx).get_chat_messages().unwrap_or_default()
+    }
+
+    pub fn send_chat_from_input(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.is_chat_mode(cx) {
+            return false;
+        }
+        let text = self.chat_input.read(cx).value().to_string();
+        if text.trim().is_empty() {
+            return false;
+        }
+        match self
+            .core
+            .update(cx, |core, _cx| core.add_chat_message(text))
+        {
+            Ok(_) => {
+                self.chat_input
+                    .update(cx, |inp, cx| inp.set_value("", window, cx));
+                self.pending_chat_scroll_bottom = true;
+                self.chat_scroll.scroll_to_bottom();
+                self.status = SharedString::default();
+                self.status_is_error = false;
+                cx.notify();
+                true
+            }
+            Err(e) => {
+                self.status = format!("Send failed: {e}").into();
+                self.status_is_error = true;
+                cx.notify();
+                false
+            }
+        }
+    }
+
+    pub fn send_chat_text(&mut self, text: &str, cx: &mut Context<Self>) -> Result<(), String> {
+        self.core.update(cx, |core, _cx| {
+            core.add_chat_message(text.to_string())
+                .map_err(|e| e.to_string())
+        })?;
+        self.pending_chat_scroll_bottom = true;
+        self.chat_scroll.scroll_to_bottom();
+        self.status = SharedString::default();
+        cx.notify();
+        Ok(())
+    }
+
+    pub fn start_edit_chat_message(&mut self, id: usize, cx: &mut Context<Self>) {
+        if let Some(msg) = self.chat_messages(cx).into_iter().find(|m| m.id == id) {
+            self.editing_chat_message_id = Some(id);
+            self.confirm_delete_chat_id = None;
+            self.pending_chat_edit_set = Some(msg.content);
+            cx.notify();
+        }
+    }
+
+    pub fn save_chat_message_edit(
+        &mut self,
+        id: usize,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let text = self.chat_edit_input.read(cx).value().to_string();
+        self.core.update(cx, |core, _cx| {
+            core.update_chat_message(id, text)
+                .map_err(|e| e.to_string())
+        })?;
+        self.editing_chat_message_id = None;
+        self.pending_chat_edit_set = None;
+        cx.notify();
+        Ok(())
+    }
+
+    pub fn cancel_edit_chat_message(&mut self, cx: &mut Context<Self>) {
+        self.editing_chat_message_id = None;
+        self.pending_chat_edit_set = None;
+        cx.notify();
+    }
+
+    pub fn request_delete_chat_message(&mut self, id: usize, cx: &mut Context<Self>) {
+        self.confirm_delete_chat_id = Some(id);
+        self.editing_chat_message_id = None;
+        cx.notify();
+    }
+
+    pub fn cancel_delete_chat_message(&mut self, cx: &mut Context<Self>) {
+        self.confirm_delete_chat_id = None;
+        cx.notify();
+    }
+
+    pub fn confirm_delete_chat_message(
+        &mut self,
+        id: usize,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        self.core.update(cx, |core, _cx| {
+            core.delete_chat_message(id).map_err(|e| e.to_string())
+        })?;
+        self.confirm_delete_chat_id = None;
+        self.editing_chat_message_id = None;
+        cx.notify();
+        Ok(())
+    }
+
+    pub fn format_chat_timestamp(timestamp: i64) -> String {
+        Local
+            .timestamp_opt(timestamp, 0)
+            .single()
+            .map(|dt| dt.format("%Y-%m-%d %H:%M:%S").to_string())
+            .unwrap_or_else(|| timestamp.to_string())
     }
 
     pub fn prompt_rename_passage(
@@ -1253,11 +1475,25 @@ impl Render for SafeWritingView {
                 inp.set_value(t.as_str(), window, cx);
             });
         }
+        if self.pending_chat_input_clear {
+            self.pending_chat_input_clear = false;
+            self.chat_input
+                .update(cx, |inp, cx| inp.set_value("", window, cx));
+        }
+        if let Some(t) = self.pending_chat_edit_set.take() {
+            self.chat_edit_input
+                .update(cx, |inp, cx| inp.set_value(t.as_str(), window, cx));
+        }
+        if self.pending_chat_scroll_bottom {
+            self.pending_chat_scroll_bottom = false;
+            self.chat_scroll.scroll_to_bottom();
+        }
 
         let weak = cx.entity().downgrade();
         let pal = theme::palette(cx);
         let config = self.core.read(cx).get_config();
         let session_open = self.has_session(cx);
+        let is_chat = session_open && self.is_chat_mode(cx);
         let current_file = self.core.read(cx).get_current_file().unwrap_or_default();
         let dirty = self.is_dirty(cx);
         let font_size = config.font_size.clamp(14.0, 40.0);
@@ -1322,7 +1558,7 @@ impl Render for SafeWritingView {
         // Panel 1: PassageList
         main_row = main_row.child(
             resizable_panel()
-                .visible(session_open)
+                .visible(session_open && !is_chat)
                 .size(px(config.passage_list_width.clamp(120.0, 320.0)))
                 .size_range(px(120.0)..px(320.0))
                 .fixed()
@@ -1330,7 +1566,9 @@ impl Render for SafeWritingView {
         );
 
         // Panel 2: Center editor-area
-        main_row = main_row.child(resizable_panel().size(px(480.)).child(if session_open {
+        main_row = main_row.child(resizable_panel().size(px(480.)).child(if is_chat {
+            self.render_chat_card(&weak, &pal, font_size, cx)
+        } else if session_open {
             self.render_center_editor(
                 &weak,
                 &pal,
@@ -1978,6 +2216,384 @@ impl SafeWritingView {
                                             }),
                                     ),
                             ),
+                    ),
+            )
+            .into_any_element()
+    }
+}
+
+impl SafeWritingView {
+    fn render_chat_card(
+        &mut self,
+        weak: &WeakEntity<SafeWritingView>,
+        pal: &theme::Palette,
+        font_size: f32,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let messages = self.chat_messages(cx);
+        let dirty = self.is_dirty(cx);
+        let current_file = self.core.read(cx).get_current_file().unwrap_or_default();
+        let editing_id = self.editing_chat_message_id;
+        let confirm_del_id = self.confirm_delete_chat_id;
+
+        let mut list_inner = div()
+            .w_full()
+            .max_w(px(820.))
+            .mx_auto()
+            .flex()
+            .flex_col()
+            .gap(px(12.));
+
+        if messages.is_empty() {
+            list_inner = list_inner.child(
+                div()
+                    .w_full()
+                    .py_8()
+                    .flex()
+                    .justify_center()
+                    .text_color(pal.text_muted)
+                    .text_size(px(15.))
+                    .child("No messages yet. Write below and press Enter to send."),
+            );
+        }
+
+        for msg in &messages {
+            let mid = msg.id;
+            let ts_label = Self::format_chat_timestamp(msg.timestamp);
+            let mut card = div()
+                .w_full()
+                .rounded(px(8.))
+                .px_4()
+                .py_3()
+                .bg(pal.bg_primary)
+                .flex()
+                .flex_col()
+                .gap_2();
+
+            let mut header = h_flex().w_full().items_center().justify_between().child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(pal.text_muted)
+                    .child(ts_label),
+            );
+
+            if editing_id != Some(mid) {
+                header = header.child(
+                    h_flex()
+                        .gap_1()
+                        .child(
+                            div()
+                                .id(format!("chat-edit-btn-{mid}"))
+                                .debug_selector(move || format!("chat-edit-btn-{mid}"))
+                                .px_2()
+                                .py_0p5()
+                                .rounded(px(4.))
+                                .text_size(px(12.))
+                                .text_color(pal.text_muted)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(pal.hover_bg).text_color(pal.text_primary))
+                                .child("Edit")
+                                .on_click({
+                                    let w = weak.clone();
+                                    move |_ev, _window, cx| {
+                                        if let Some(view) = w.upgrade() {
+                                            view.update(cx, |this, cx| {
+                                                this.start_edit_chat_message(mid, cx)
+                                            });
+                                        }
+                                    }
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id(format!("chat-delete-btn-{mid}"))
+                                .debug_selector(move || format!("chat-delete-btn-{mid}"))
+                                .px_2()
+                                .py_0p5()
+                                .rounded(px(4.))
+                                .text_size(px(12.))
+                                .text_color(pal.danger)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(pal.hover_bg))
+                                .child("Delete")
+                                .on_click({
+                                    let w = weak.clone();
+                                    move |_ev, _window, cx| {
+                                        if let Some(view) = w.upgrade() {
+                                            view.update(cx, |this, cx| {
+                                                this.request_delete_chat_message(mid, cx)
+                                            });
+                                        }
+                                    }
+                                }),
+                        ),
+                );
+            }
+
+            card = card.child(header);
+
+            if editing_id == Some(mid) {
+                card = card
+                    .child(
+                        div()
+                            .debug_selector(move || "chat-edit-box".to_string())
+                            .w_full()
+                            .child(Textarea::new(&self.chat_edit_input).w_full()),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .justify_end()
+                            .child(
+                                div()
+                                    .id(format!("chat-cancel-edit-{mid}"))
+                                    .px_3()
+                                    .py_1()
+                                    .rounded(px(5.))
+                                    .text_size(px(12.))
+                                    .bg(theme::colors(cx).secondary)
+                                    .text_color(pal.text_primary)
+                                    .cursor_pointer()
+                                    .child("Cancel")
+                                    .on_click({
+                                        let w = weak.clone();
+                                        move |_ev, _window, cx| {
+                                            if let Some(view) = w.upgrade() {
+                                                view.update(cx, |this, cx| {
+                                                    this.cancel_edit_chat_message(cx)
+                                                });
+                                            }
+                                        }
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id(format!("chat-save-edit-{mid}"))
+                                    .debug_selector(move || "chat-save-edit".to_string())
+                                    .px_3()
+                                    .py_1()
+                                    .rounded(px(5.))
+                                    .text_size(px(12.))
+                                    .bg(pal.accent)
+                                    .text_color(pal.accent_text)
+                                    .cursor_pointer()
+                                    .child("Save")
+                                    .on_click({
+                                        let w = weak.clone();
+                                        move |_ev, _window, cx| {
+                                            if let Some(view) = w.upgrade() {
+                                                view.update(cx, |this, cx| {
+                                                    let _ = this.save_chat_message_edit(mid, cx);
+                                                });
+                                            }
+                                        }
+                                    }),
+                            ),
+                    );
+            } else {
+                let md_id = format!("chat-md-{mid}");
+                card = card.child(
+                    div()
+                        .w_full()
+                        .debug_selector(move || format!("chat-md-rendered-{mid}"))
+                        .font_family(SharedString::from(theme::FONT_FAMILY))
+                        .text_size(px(font_size))
+                        .text_color(pal.text_primary)
+                        .child(TextView::markdown(md_id, msg.content.clone()).selectable(true)),
+                );
+
+                if confirm_del_id == Some(mid) {
+                    card = card.child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(pal.danger)
+                                    .child("Delete this message?"),
+                            )
+                            .child(
+                                div()
+                                    .id(format!("chat-cancel-del-{mid}"))
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded(px(4.))
+                                    .text_size(px(12.))
+                                    .bg(theme::colors(cx).secondary)
+                                    .text_color(pal.text_primary)
+                                    .cursor_pointer()
+                                    .child("Cancel")
+                                    .on_click({
+                                        let w = weak.clone();
+                                        move |_ev, _window, cx| {
+                                            if let Some(view) = w.upgrade() {
+                                                view.update(cx, |this, cx| {
+                                                    this.cancel_delete_chat_message(cx)
+                                                });
+                                            }
+                                        }
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id(format!("chat-confirm-del-{mid}"))
+                                    .debug_selector(|| "chat-confirm-delete".to_string())
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded(px(4.))
+                                    .text_size(px(12.))
+                                    .text_color(gpui::white())
+                                    .bg(pal.danger)
+                                    .cursor_pointer()
+                                    .child("Delete")
+                                    .on_click({
+                                        let w = weak.clone();
+                                        move |_ev, _window, cx| {
+                                            if let Some(view) = w.upgrade() {
+                                                view.update(cx, |this, cx| {
+                                                    let _ =
+                                                        this.confirm_delete_chat_message(mid, cx);
+                                                });
+                                            }
+                                        }
+                                    }),
+                            ),
+                    );
+                }
+            }
+            list_inner = list_inner.child(card);
+        }
+
+        let list_outer = div()
+            .id("chat-message-list")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.chat_scroll)
+            .p_4()
+            .child(list_inner);
+
+        div()
+            .size_full()
+            .rounded(px(12.))
+            .bg(pal.bg_card)
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(
+                h_flex()
+                    .w_full()
+                    .px_4()
+                    .py_2()
+                    .items_center()
+                    .justify_between()
+                    .border_b_1()
+                    .border_color(pal.border_faint)
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .text_color(pal.text_muted)
+                                    .child(current_file),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(pal.accent)
+                                    .child("Chat"),
+                            )
+                            .when(dirty, |d| {
+                                d.child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(pal.danger)
+                                        .child("dirty"),
+                                )
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .child(Self::icon_button(
+                                "chat-save-btn",
+                                "save",
+                                "Save (Ctrl+S)",
+                                false,
+                                pal,
+                                {
+                                    let w = weak.clone();
+                                    move |_ev, _window, cx| {
+                                        if let Some(view) = w.upgrade() {
+                                            view.update(cx, |this, cx| {
+                                                let _ = this.save(cx);
+                                            });
+                                        }
+                                    }
+                                },
+                            ))
+                            .child(Self::icon_button(
+                                "chat-lock-btn",
+                                "lock",
+                                "Lock (Ctrl+L)",
+                                false,
+                                pal,
+                                {
+                                    let w = weak.clone();
+                                    move |_ev, window, cx| {
+                                        if let Some(view) = w.upgrade() {
+                                            view.update(cx, |this, cx| {
+                                                this.lock_shortcut(window, cx)
+                                            });
+                                        }
+                                    }
+                                },
+                            )),
+                    ),
+            )
+            .child(list_outer)
+            .child(
+                div()
+                    .w_full()
+                    .border_t_1()
+                    .border_color(pal.border_faint)
+                    .p_3()
+                    .flex()
+                    .items_end()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .debug_selector(|| "chat-input-field".to_string())
+                            .child(Textarea::new(&self.chat_input).w_full()),
+                    )
+                    .child(
+                        div()
+                            .id("chat-send-btn")
+                            .debug_selector(|| "chat-send-btn".to_string())
+                            .px_4()
+                            .py_2()
+                            .rounded(px(6.))
+                            .text_size(px(13.))
+                            .bg(pal.accent)
+                            .text_color(pal.accent_text)
+                            .cursor_pointer()
+                            .child("Send")
+                            .on_click({
+                                let w = weak.clone();
+                                move |_ev, window, cx| {
+                                    if let Some(view) = w.upgrade() {
+                                        view.update(cx, |this, cx| {
+                                            this.send_chat_from_input(window, cx);
+                                        });
+                                    }
+                                }
+                            }),
                     ),
             )
             .into_any_element()

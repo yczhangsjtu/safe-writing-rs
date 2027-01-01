@@ -15,7 +15,7 @@ use gpui_kit::component::{
     theme::Theme,
     v_flex,
 };
-use safe_writing_core::{config::Config, core::ConfigUpdate};
+use safe_writing_core::{FileMode, config::Config, core::ConfigUpdate};
 
 type DialogOkAction = Rc<dyn Fn(&mut Window, &mut App) -> bool>;
 
@@ -613,6 +613,213 @@ pub fn open_unsaved_prompt(
                             .on_click(move |_ev, window, cx| {
                                 window.close_dialog(cx);
                                 save_cb(window, cx);
+                            }),
+                    ),
+            )
+    });
+}
+
+pub fn open_new_file_password_prompt(
+    window: &mut Window,
+    cx: &mut App,
+    filename: &str,
+    on_submit: impl Fn(String, FileMode, &mut Window, &mut App) -> Result<(), String> + 'static,
+) {
+    let title = format!("Create New File: {filename}");
+    let pw = cx.new(|cx| {
+        InputState::new(window, cx)
+            .placeholder("Enter password")
+            .masked(true)
+            .default_value("")
+    });
+    let confirm_pw = cx.new(|cx| {
+        InputState::new(window, cx)
+            .placeholder("Confirm password")
+            .masked(true)
+            .default_value("")
+    });
+
+    let selected_mode = Rc::new(std::cell::Cell::new(FileMode::Article));
+    let err: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+    let on_submit = Rc::new(on_submit);
+    let first = Rc::new(std::cell::Cell::new(true));
+
+    let submit: DialogOkAction = {
+        let pw = pw.clone();
+        let confirm_pw = confirm_pw.clone();
+        let selected_mode = selected_mode.clone();
+        let err = err.clone();
+        let on_submit = on_submit.clone();
+        Rc::new(move |window, cx| {
+            let p1 = pw.read(cx).value().to_string();
+            let p2 = confirm_pw.read(cx).value().to_string();
+            if p1.is_empty() {
+                *err.borrow_mut() = Some("Password required".to_string());
+                return false;
+            }
+            if p1 != p2 {
+                *err.borrow_mut() = Some("Passwords do not match".to_string());
+                return false;
+            }
+            match on_submit(p1, selected_mode.get(), window, cx) {
+                Ok(()) => true,
+                Err(e) => {
+                    *err.borrow_mut() = Some(e);
+                    false
+                }
+            }
+        })
+    };
+
+    window.open_dialog(cx, move |dialog, window, cx| {
+        if first.replace(false) {
+            focus_input(&pw, window, cx);
+        }
+        let cur_mode = selected_mode.get();
+        let colors = Theme::global(cx).colors;
+        let mut content = v_flex()
+            .w_full()
+            .gap_3()
+            .child(
+                v_flex().gap_1().child(field_label("File Mode", cx)).child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            div()
+                                .id("mode-select-article")
+                                .debug_selector(|| "mode-select-article".to_string())
+                                .px_3()
+                                .py_1p5()
+                                .rounded(px(6.))
+                                .text_size(px(13.))
+                                .cursor_pointer()
+                                .bg(if cur_mode == FileMode::Article {
+                                    colors.primary
+                                } else {
+                                    colors.secondary
+                                })
+                                .text_color(if cur_mode == FileMode::Article {
+                                    colors.primary_foreground
+                                } else {
+                                    colors.foreground
+                                })
+                                .child("Article")
+                                .on_click({
+                                    let m = selected_mode.clone();
+                                    move |_ev, window, _cx| {
+                                        m.set(FileMode::Article);
+                                        window.refresh();
+                                    }
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id("mode-select-chat")
+                                .debug_selector(|| "mode-select-chat".to_string())
+                                .px_3()
+                                .py_1p5()
+                                .rounded(px(6.))
+                                .text_size(px(13.))
+                                .cursor_pointer()
+                                .bg(if cur_mode == FileMode::Chat {
+                                    colors.primary
+                                } else {
+                                    colors.secondary
+                                })
+                                .text_color(if cur_mode == FileMode::Chat {
+                                    colors.primary_foreground
+                                } else {
+                                    colors.foreground
+                                })
+                                .child("Chat")
+                                .on_click({
+                                    let m = selected_mode.clone();
+                                    move |_ev, window, _cx| {
+                                        m.set(FileMode::Chat);
+                                        window.refresh();
+                                    }
+                                }),
+                        ),
+                ),
+            )
+            .child(
+                v_flex().gap_1().child(field_label("Password", cx)).child(
+                    div()
+                        .w_full()
+                        .debug_selector(|| "newfile-password-field".to_string())
+                        .child(Input::new(&pw).w_full().mask_toggle()),
+                ),
+            )
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(field_label("Confirm Password", cx))
+                    .child(
+                        div()
+                            .w_full()
+                            .debug_selector(|| "newfile-confirm-field".to_string())
+                            .child(Input::new(&confirm_pw).w_full().mask_toggle()),
+                    ),
+            );
+
+        if let Some(e) = err.borrow().clone() {
+            content = content.child(
+                div()
+                    .id("password-dialog-error")
+                    .debug_selector(|| "password-dialog-error".to_string())
+                    .text_size(px(12.))
+                    .text_color(colors.danger)
+                    .child(e),
+            );
+        }
+
+        let submit_btn = submit.clone();
+        let submit_key = submit.clone();
+        dialog
+            .w(px(440.))
+            .title(title.clone())
+            .child(content)
+            .button_props(
+                DialogButtonProps::default().on_ok(move |_ev, window, cx| submit_key(window, cx)),
+            )
+            .footer(
+                h_flex()
+                    .w_full()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("password-cancel")
+                            .px_3()
+                            .py_1p5()
+                            .rounded(px(6.))
+                            .text_size(px(13.))
+                            .text_color(colors.foreground)
+                            .bg(colors.secondary)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(colors.secondary_hover))
+                            .child("Cancel")
+                            .on_click(|_ev, window, cx| window.close_dialog(cx)),
+                    )
+                    .child(
+                        div()
+                            .id("password-submit")
+                            .debug_selector(|| "password-dialog-submit".to_string())
+                            .px_3()
+                            .py_1p5()
+                            .rounded(px(6.))
+                            .text_size(px(13.))
+                            .text_color(colors.primary_foreground)
+                            .bg(colors.primary)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(colors.primary_hover))
+                            .child("Create")
+                            .on_click(move |_ev, window, cx| {
+                                if submit_btn(window, cx) {
+                                    window.close_dialog(cx);
+                                } else {
+                                    window.refresh();
+                                }
                             }),
                     ),
             )

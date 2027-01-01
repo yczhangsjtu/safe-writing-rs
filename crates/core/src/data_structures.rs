@@ -1,6 +1,7 @@
 use crate::{encode::base64_encode, error::Error};
 
 pub const IMAGE_SEP: u8 = 0x88;
+pub const CHAT_MAGIC: &str = ":CHAT_V1:";
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Passage {
@@ -29,12 +30,36 @@ impl Passage {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
+pub enum FileMode {
+    #[default]
+    Article,
+    Chat,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ChatMessage {
+    pub id: usize,
+    pub timestamp: i64,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ChatWire {
+    pub next_id: usize,
+    pub messages: Vec<ChatMessage>,
+}
+
 #[derive(Default, Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PlainText {
     pub next_id: usize,
     pub content: Vec<Passage>,
     #[serde(skip)]
     pub images: Vec<Vec<u8>>,
+    #[serde(skip)]
+    pub mode: FileMode,
+    #[serde(skip)]
+    pub chat_messages: Vec<ChatMessage>,
 }
 
 impl PlainText {
@@ -43,6 +68,18 @@ impl PlainText {
             next_id,
             content,
             images,
+            mode: FileMode::Article,
+            chat_messages: Vec::new(),
+        }
+    }
+
+    pub fn new_chat(next_id: usize, chat_messages: Vec<ChatMessage>) -> Self {
+        Self {
+            next_id,
+            content: Vec::new(),
+            images: Vec::new(),
+            mode: FileMode::Chat,
+            chat_messages,
         }
     }
 
@@ -67,7 +104,7 @@ impl PlainText {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.content.is_empty()
+        self.content.is_empty() && self.chat_messages.is_empty()
     }
 
     pub fn get_first_passage_text(&self) -> Option<String> {
@@ -134,18 +171,27 @@ impl PlainText {
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        // Encode passages
-        let passages_data = self
-            .content
-            .iter()
-            .map(|p| p.encode())
-            .collect::<Vec<_>>()
-            .join("|");
+        let text_data = match self.mode {
+            FileMode::Article => {
+                let passages_data = self
+                    .content
+                    .iter()
+                    .map(|p| p.encode())
+                    .collect::<Vec<_>>()
+                    .join("|");
+                format!("{passages_data}:FontSize=24")
+            }
+            FileMode::Chat => {
+                let wire = ChatWire {
+                    next_id: self.next_id,
+                    messages: self.chat_messages.clone(),
+                };
+                let json = serde_json::to_vec(&wire).expect("ChatWire always serializes");
+                format!("{}{}:FontSize=24", CHAT_MAGIC, base64_encode(&json))
+            }
+        };
 
-        let text_data = format!("{}:FontSize=24", passages_data);
-
-        let text_bytes = text_data.as_bytes().to_vec();
-
+        let text_bytes = text_data.into_bytes();
         if self.images.is_empty() {
             text_bytes
         } else {

@@ -3,7 +3,7 @@ use hmac::{Hmac, Mac};
 use rand::{RngCore, SeedableRng, rngs::StdRng};
 
 use crate::{
-    data_structures::{IMAGE_SEP, Passage, PlainText},
+    data_structures::{CHAT_MAGIC, ChatWire, IMAGE_SEP, Passage, PlainText},
     encode::{base64_decode, base64_decode_to_bytes, base64_encode},
     error::Error,
 };
@@ -93,6 +93,14 @@ pub fn decrypt(password: &str, iv: &str, data: &str, mac: &str) -> Result<PlainT
         }
         splitted_images
     };
+
+    if let Some(rest) = plaintext.strip_prefix(CHAT_MAGIC) {
+        let payload_b64 = extract_passages_text(rest);
+        let json_bytes = base64_decode_to_bytes(payload_b64)?;
+        let wire: ChatWire = serde_json::from_slice(&json_bytes)
+            .map_err(|e| Error::FailedToParseJson(e.to_string()))?;
+        return Ok(PlainText::new_chat(wire.next_id, wire.messages));
+    }
 
     let passages_text = extract_passages_text(&plaintext);
 

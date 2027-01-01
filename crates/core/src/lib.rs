@@ -9,4 +9,8 @@ pub mod safe_note;
 pub mod state;
 
 pub use core::AppCore;
+pub use data_structures::{ChatMessage, FileMode};
 pub use error::Error;
+
+#[cfg(test)]
+mod chat_mode_tests;

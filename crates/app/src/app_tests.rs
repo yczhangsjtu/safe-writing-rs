@@ -10,7 +10,7 @@ use gpui::{
 };
 use gpui_kit::base::Root;
 use gpui_kit::component::WindowExt as _;
-use safe_writing_core::{AppCore, config::Config};
+use safe_writing_core::{AppCore, FileMode, config::Config};
 
 use crate::{
     SafeWritingView, build_core,
@@ -632,5 +632,303 @@ fn wrong_password_keeps_dialog_open_and_retry_succeeds(cx: &mut TestAppContext) 
     assert!(
         vcx.debug_bounds("status-toast").is_none(),
         "toast dismissed on click"
+    );
+}
+
+fn db_dyn(vcx: &mut VisualTestContext, name: String) -> Option<gpui::Bounds<gpui::Pixels>> {
+    vcx.debug_bounds(Box::leak(name.into_boxed_str()))
+}
+
+#[gpui::test]
+fn new_file_dialog_choose_chat_or_default_article_mode(cx: &mut TestAppContext) {
+    use gpui::Modifiers;
+    init_test_app(cx);
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
+    let (core, config_path) = make_core_in_dir(&dir);
+    let (view, vcx) = mount_root(cx, core, config_path);
+    draw(vcx);
+
+    // 1. Default Article mode without touching mode buttons.
+    vcx.update(|window, cx| {
+        let weak_view = view.downgrade();
+        dialogs::open_new_file_password_prompt(
+            window,
+            cx,
+            "默认本",
+            move |password, mode, _w, cx| {
+                weak_view
+                    .update(cx, |this, cx| {
+                        this.create_and_open_file_with_mode("默认本", &password, mode, cx)
+                    })
+                    .map_err(|e| e.to_string())?
+            },
+        );
+    });
+    vcx.run_until_parked();
+    draw(vcx);
+
+    let pw_b = vcx.debug_bounds("newfile-password-field").unwrap();
+    vcx.simulate_click(pw_b.center(), Modifiers::default());
+    vcx.simulate_input("pw1");
+    let cf_b = vcx.debug_bounds("newfile-confirm-field").unwrap();
+    vcx.simulate_click(cf_b.center(), Modifiers::default());
+    vcx.simulate_input("pw1");
+    let sub_b = vcx.debug_bounds("password-dialog-submit").unwrap();
+    vcx.simulate_click(sub_b.center(), Modifiers::default());
+    vcx.run_until_parked();
+    draw(vcx);
+
+    assert!(!vcx.update(|_, cx| view.read(cx).is_chat_mode(cx)));
+    assert_eq!(
+        vcx.update(|_, cx| view.read(cx).core.read(cx).get_file_mode()),
+        FileMode::Article
+    );
+    assert!(
+        !vcx.update(|_, cx| {
+            view.read(cx)
+                .core
+                .read(cx)
+                .get_passages()
+                .unwrap()
+                .is_empty()
+        }),
+        "article file gets a default passage"
+    );
+
+    // 2. Choose Chat mode by clicking mode button.
+    vcx.update(|window, cx| {
+        let weak_view = view.downgrade();
+        dialogs::open_new_file_password_prompt(
+            window,
+            cx,
+            "聊天本",
+            move |password, mode, _w, cx| {
+                weak_view
+                    .update(cx, |this, cx| {
+                        this.create_and_open_file_with_mode("聊天本", &password, mode, cx)
+                    })
+                    .map_err(|e| e.to_string())?
+            },
+        );
+    });
+    vcx.run_until_parked();
+    draw(vcx);
+
+    let chat_mode_b = vcx.debug_bounds("mode-select-chat").unwrap();
+    vcx.simulate_click(chat_mode_b.center(), Modifiers::default());
+    vcx.run_until_parked();
+    draw(vcx);
+
+    let pw_b = vcx.debug_bounds("newfile-password-field").unwrap();
+    vcx.simulate_click(pw_b.center(), Modifiers::default());
+    vcx.simulate_input("pw2");
+    let cf_b = vcx.debug_bounds("newfile-confirm-field").unwrap();
+    vcx.simulate_click(cf_b.center(), Modifiers::default());
+    vcx.simulate_input("pw2");
+    let sub_b = vcx.debug_bounds("password-dialog-submit").unwrap();
+    vcx.simulate_click(sub_b.center(), Modifiers::default());
+    vcx.run_until_parked();
+    draw(vcx);
+
+    assert!(vcx.update(|_, cx| view.read(cx).is_chat_mode(cx)));
+    assert!(
+        vcx.update(|_, cx| {
+            view.read(cx)
+                .core
+                .read(cx)
+                .get_passages()
+                .unwrap()
+                .is_empty()
+        }),
+        "chat file has no titled passages"
+    );
+
+    let raw_chat = std::fs::read_to_string(dir.join("聊天本.safe")).unwrap();
+    assert_eq!(raw_chat.lines().count(), 3);
+    assert!(!raw_chat.contains("CHAT"));
+
+    // Reopen the earlier Article file: mode auto-detected after decryption.
+    vcx.update(|_, cx| {
+        view.update(cx, |this, cx| {
+            this.open_file_with_password("默认本", "pw1", None, cx)
+                .unwrap();
+        });
+    });
+    draw(vcx);
+    assert!(!vcx.update(|_, cx| view.read(cx).is_chat_mode(cx)));
+
+    // Reopen the Chat file from sidebar flow: back to chat mode, no passage auto-added.
+    vcx.update(|_, cx| {
+        view.update(cx, |this, cx| {
+            this.open_file_with_password("聊天本", "pw2", None, cx)
+                .unwrap();
+        });
+    });
+    draw(vcx);
+    assert!(vcx.update(|_, cx| view.read(cx).is_chat_mode(cx)));
+}
+
+#[gpui::test]
+fn chat_ui_send_markdown_edit_delete_and_scroll_to_latest_on_open(cx: &mut TestAppContext) {
+    use gpui::Modifiers;
+    init_test_app(cx);
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
+    let (core, config_path) = make_core_in_dir(&dir);
+    let (view, vcx) = mount_root(cx, core, config_path);
+    draw(vcx);
+
+    vcx.update(|_, cx| {
+        view.update(cx, |this, cx| {
+            this.create_and_open_file_with_mode("chat-ui", "pw-chat", FileMode::Chat, cx)
+                .unwrap();
+        });
+    });
+    draw(vcx);
+
+    // Input holds plain Markdown text without rendering before send.
+    let in_b = vcx.debug_bounds("chat-input-field").unwrap();
+    vcx.simulate_click(in_b.center(), Modifiers::default());
+    vcx.simulate_input("第一条 **加粗内容** 和 `code`");
+    let raw_input = vcx.update(|_, cx| view.read(cx).chat_input.read(cx).value().to_string());
+    assert_eq!(raw_input, "第一条 **加粗内容** 和 `code`");
+    assert_eq!(vcx.update(|_, cx| view.read(cx).chat_messages(cx).len()), 0);
+    assert!(vcx.debug_bounds("chat-md-rendered-0").is_none());
+
+    // Click Send: appends to list and clears input; now Markdown renders.
+    let send_b = vcx.debug_bounds("chat-send-btn").unwrap();
+    vcx.simulate_click(send_b.center(), Modifiers::default());
+    vcx.run_until_parked();
+    draw(vcx);
+    assert_eq!(vcx.update(|_, cx| view.read(cx).chat_messages(cx).len()), 1);
+    assert!(vcx.update(|_, cx| view.read(cx).chat_input.read(cx).value().is_empty()));
+    let first_id = vcx.update(|_, cx| view.read(cx).chat_messages(cx)[0].id);
+    draw(vcx);
+    assert!(
+        db_dyn(vcx, format!("chat-md-rendered-{first_id}")).is_some(),
+        "sent message renders Markdown view"
+    );
+
+    // Enter sends, Shift+Enter inserts newline without sending.
+    vcx.simulate_click(in_b.center(), Modifiers::default());
+    vcx.simulate_input("第二段");
+    vcx.simulate_keystrokes("shift-enter");
+    vcx.simulate_input("换行继续");
+    assert_eq!(vcx.update(|_, cx| view.read(cx).chat_messages(cx).len()), 1);
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+    draw(vcx);
+    let msgs = vcx.update(|_, cx| view.read(cx).chat_messages(cx));
+    assert_eq!(msgs.len(), 2);
+    assert!(
+        msgs[1].content.contains('\n'),
+        "Shift+Enter newline preserved: {}",
+        msgs[1].content
+    );
+    let second_id = msgs[1].id;
+    let second_ts = msgs[1].timestamp;
+
+    // Edit second message via real Edit button and Save button clicks.
+    let edit_b = db_dyn(vcx, format!("chat-edit-btn-{second_id}")).unwrap();
+    vcx.simulate_click(edit_b.center(), Modifiers::default());
+    draw(vcx);
+    assert!(vcx.debug_bounds("chat-edit-box").is_some());
+    let eb = vcx.debug_bounds("chat-edit-box").unwrap();
+    vcx.simulate_click(eb.center(), Modifiers::default());
+    vcx.simulate_keystrokes("ctrl-a");
+    vcx.simulate_input("**改好的 Markdown** 内容");
+    let save_edit_b = vcx.debug_bounds("chat-save-edit").unwrap();
+    vcx.simulate_click(save_edit_b.center(), Modifiers::default());
+    vcx.run_until_parked();
+    draw(vcx);
+
+    let after_edit = vcx.update(|_, cx| view.read(cx).chat_messages(cx));
+    assert_eq!(after_edit.len(), 2);
+    assert_eq!(after_edit[1].content, "**改好的 Markdown** 内容");
+    assert_eq!(
+        after_edit[1].timestamp, second_ts,
+        "edit keeps original timestamp"
+    );
+    assert_eq!(after_edit[1].id, second_id);
+    assert!(vcx.update(|_, cx| view.read(cx).editing_chat_message_id.is_none()));
+
+    // Delete second message: Cancel first, then confirm.
+    let del_b = db_dyn(vcx, format!("chat-delete-btn-{second_id}")).unwrap();
+    vcx.simulate_click(del_b.center(), Modifiers::default());
+    draw(vcx);
+    assert!(vcx.debug_bounds("chat-confirm-delete").is_some());
+    vcx.update(|_, cx| {
+        view.update(cx, |this, cx| this.cancel_delete_chat_message(cx));
+    });
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("chat-confirm-delete").is_none());
+    assert_eq!(vcx.update(|_, cx| view.read(cx).chat_messages(cx).len()), 2);
+
+    vcx.simulate_click(del_b.center(), Modifiers::default());
+    draw(vcx);
+    let confirm_del_b = vcx.debug_bounds("chat-confirm-delete").unwrap();
+    vcx.simulate_click(confirm_del_b.center(), Modifiers::default());
+    vcx.run_until_parked();
+    draw(vcx);
+    assert_eq!(vcx.update(|_, cx| view.read(cx).chat_messages(cx).len()), 1);
+
+    // Add enough messages to overflow the viewport, save, lock, and reopen.
+    for i in 0..40 {
+        vcx.update(|_, cx| {
+            view.update(cx, |this, cx| {
+                this.send_chat_text(&format!("长消息第 {i} 条\n第二行文字\n第三行文字"), cx)
+                    .unwrap();
+            });
+        });
+    }
+    vcx.update(|_, cx| {
+        view.update(cx, |this, cx| {
+            this.save(cx).unwrap();
+        });
+    });
+    vcx.update(|window, cx| {
+        view.update(cx, |this, cx| this.lock_current_file(window, cx));
+    });
+    vcx.update(|_, cx| {
+        view.update(cx, |this, cx| {
+            this.open_file_with_password("chat-ui", "pw-chat", None, cx)
+                .unwrap();
+        });
+    });
+    draw(vcx);
+    draw(vcx);
+
+    let (off_y, max_y) = vcx.update(|_, cx| {
+        let s = &view.read(cx).chat_scroll;
+        (s.offset().y, s.max_offset().y)
+    });
+    assert!(
+        off_y < gpui::px(-50.0) && (off_y.abs() - max_y.abs()).abs() < gpui::px(4.0),
+        "chat opens scrolled to bottom: offset_y={off_y:?} max_y={max_y:?}"
+    );
+
+    // Fresh window opening a pre-opened chat file also scrolls to bottom.
+    let (fresh_core, fresh_cfg) = {
+        let mut c = AppCore::with_config_path(
+            Config {
+                data_dir: dir.to_string_lossy().into_owned(),
+                ..Default::default()
+            },
+            dir.join("config.toml"),
+        );
+        c.open_and_decrypt("chat-ui", "pw-chat").unwrap();
+        (c, dir.join("config.toml"))
+    };
+    let (view2, vcx2) = mount_root(cx, fresh_core, fresh_cfg);
+    draw(vcx2);
+    draw(vcx2);
+    let (off2, max2) = vcx2.update(|_, cx| {
+        let s = &view2.read(cx).chat_scroll;
+        (s.offset().y, s.max_offset().y)
+    });
+    assert!(
+        off2 < gpui::px(-50.0) && (off2.abs() - max2.abs()).abs() < gpui::px(4.0),
+        "fresh window chat opens at bottom: offset_y={off2:?} max_y={max2:?}"
     );
 }

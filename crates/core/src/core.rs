@@ -1,8 +1,9 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::config::{Config, ensure_data_dir, get_config_file_path, load_or_create_config};
-use crate::data_structures::{Passage, PlainText};
+use crate::data_structures::{ChatMessage, FileMode, Passage, PlainText};
 use crate::encode::base64_decode_to_bytes;
 use crate::error::Error;
 use crate::safe_note::load_safe_note_file;
@@ -144,11 +145,23 @@ impl AppCore {
     }
 
     pub fn create_file(&self, filename: &str, password: &str) -> Result<(), Error> {
+        self.create_file_with_mode(filename, password, FileMode::Article)
+    }
+
+    pub fn create_file_with_mode(
+        &self,
+        filename: &str,
+        password: &str,
+        mode: FileMode,
+    ) -> Result<(), Error> {
         let file_path = self.safe_file_path(filename)?;
         if file_path.exists() {
             return Err(Error::FileAlreadyExists(filename.to_string()));
         }
-        let plaintext = PlainText::empty();
+        let plaintext = match mode {
+            FileMode::Article => PlainText::empty(),
+            FileMode::Chat => PlainText::new_chat(0, Vec::new()),
+        };
         let ciphertext = plaintext.encrypt(password);
         std::fs::write(&file_path, ciphertext)
             .map_err(|e| Error::Message(format!("Failed to create file: {}", e)))
@@ -313,6 +326,83 @@ impl AppCore {
             num_images: plaintext.num_images(),
             filename: new_filename.to_string(),
         })
+    }
+
+    pub fn get_file_mode(&self) -> FileMode {
+        self.current_session
+            .as_ref()
+            .map(|s| s.plaintext.mode)
+            .unwrap_or(FileMode::Article)
+    }
+
+    pub fn get_chat_messages(&self) -> Result<Vec<ChatMessage>, Error> {
+        let session = self.current_session.as_ref().ok_or(Error::NoFileOpen)?;
+        Ok(session.plaintext.chat_messages.clone())
+    }
+
+    pub fn add_chat_message(&mut self, content: impl Into<String>) -> Result<ChatMessage, Error> {
+        let session = self.current_session.as_mut().ok_or(Error::NoFileOpen)?;
+        if session.plaintext.mode != FileMode::Chat {
+            return Err(Error::Message("Not a chat file".to_string()));
+        }
+        let content = content.into();
+        if content.trim().is_empty() {
+            return Err(Error::Message("Message cannot be empty".to_string()));
+        }
+        let id = session.plaintext.next_id;
+        session.plaintext.next_id += 1;
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let msg = ChatMessage {
+            id,
+            timestamp,
+            content,
+        };
+        session.plaintext.chat_messages.push(msg.clone());
+        session.dirty = true;
+        Ok(msg)
+    }
+
+    pub fn update_chat_message(
+        &mut self,
+        message_id: usize,
+        new_content: impl Into<String>,
+    ) -> Result<(), Error> {
+        let session = self.current_session.as_mut().ok_or(Error::NoFileOpen)?;
+        if session.plaintext.mode != FileMode::Chat {
+            return Err(Error::Message("Not a chat file".to_string()));
+        }
+        let content = new_content.into();
+        if content.trim().is_empty() {
+            return Err(Error::Message("Message cannot be empty".to_string()));
+        }
+        let msg = session
+            .plaintext
+            .chat_messages
+            .iter_mut()
+            .find(|m| m.id == message_id)
+            .ok_or_else(|| Error::Message(format!("Message {} not found", message_id)))?;
+        msg.content = content;
+        session.dirty = true;
+        Ok(())
+    }
+
+    pub fn delete_chat_message(&mut self, message_id: usize) -> Result<(), Error> {
+        let session = self.current_session.as_mut().ok_or(Error::NoFileOpen)?;
+        if session.plaintext.mode != FileMode::Chat {
+            return Err(Error::Message("Not a chat file".to_string()));
+        }
+        let pos = session
+            .plaintext
+            .chat_messages
+            .iter()
+            .position(|m| m.id == message_id)
+            .ok_or_else(|| Error::Message(format!("Message {} not found", message_id)))?;
+        session.plaintext.chat_messages.remove(pos);
+        session.dirty = true;
+        Ok(())
     }
 
     pub fn get_passages(&self) -> Result<Vec<Passage>, Error> {
