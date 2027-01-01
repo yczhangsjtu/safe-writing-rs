@@ -1,9 +1,8 @@
 use std::{cell::RefCell, rc::Rc};
 
 use gpui::{
-    App, AppContext as _, ClickEvent, FocusHandle, Focusable as _, InteractiveElement as _,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
-    px,
+    App, AppContext as _, FocusHandle, Focusable as _, InteractiveElement as _, ParentElement as _,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 use gpui_kit::component::{
     Sizable as _, WindowExt as _,
@@ -36,29 +35,6 @@ fn field_label(text: impl Into<SharedString>, cx: &App) -> gpui::Div {
         .text_size(px(12.))
         .text_color(Theme::global(cx).colors.muted_foreground)
         .child(text.into())
-}
-
-fn footer_buttons(
-    ok_label: &'static str,
-    danger: bool,
-    on_ok: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl gpui::IntoElement {
-    h_flex()
-        .w_full()
-        .justify_end()
-        .gap_2()
-        .child(
-            Button::new("dialog-cancel")
-                .small()
-                .label("Cancel")
-                .on_click(|_ev, window, cx| {
-                    window.close_dialog(cx);
-                }),
-        )
-        .child({
-            let b = Button::new("dialog-ok").small().label(ok_label);
-            if danger { b.danger() } else { b.primary() }.on_click(on_ok)
-        })
 }
 
 fn focus_input(input: &gpui::Entity<InputState>, window: &mut Window, cx: &mut App) {
@@ -343,6 +319,29 @@ pub fn open_text_prompt(
     let label = label.to_string();
     let first = Rc::new(std::cell::Cell::new(true));
 
+    // Shared submit path used by BOTH Enter (host Confirm action) and the OK button click.
+    // Closes the prompt dialog before invoking on_submit so chained dialogs stay open.
+    let submit: DialogOkAction = {
+        let input = input.clone();
+        let textarea = textarea.clone();
+        let err = err.clone();
+        let on_submit = on_submit.clone();
+        Rc::new(move |window, cx| {
+            let value = if let Some(ta) = &textarea {
+                ta.read(cx).value().to_string()
+            } else {
+                input.read(cx).value().to_string()
+            };
+            if !allow_empty && value.trim().is_empty() {
+                *err.borrow_mut() = Some("内容不能为空".to_string());
+                return false;
+            }
+            window.close_dialog(cx);
+            on_submit(value, window, cx);
+            false
+        })
+    };
+
     window.open_dialog(cx, move |dialog, window, cx| {
         if first.replace(false) {
             if let Some(ta) = &textarea {
@@ -352,44 +351,84 @@ pub fn open_text_prompt(
                 focus_input(&input, window, cx);
             }
         }
-        let value = if let Some(ta) = &textarea {
-            ta.read(cx).value().to_string()
-        } else {
-            input.read(cx).value().to_string()
-        };
         let err_text = err.borrow().clone();
         let mut content = v_flex()
             .w_full()
             .gap_2()
             .child(field_label(label.clone(), cx));
         content = if let Some(ta) = &textarea {
-            content.child(Textarea::new(ta).w_full())
+            content.child(
+                div()
+                    .w_full()
+                    .debug_selector(|| "text-prompt-input".to_string())
+                    .child(Textarea::new(ta).w_full()),
+            )
         } else {
-            content.child(Input::new(&input).w_full())
+            content.child(
+                div()
+                    .w_full()
+                    .debug_selector(|| "text-prompt-input".to_string())
+                    .child(Input::new(&input).w_full()),
+            )
         };
         if let Some(e) = err_text {
             content = content.child(
                 div()
+                    .debug_selector(|| "text-prompt-error".to_string())
                     .text_size(px(12.))
                     .text_color(Theme::global(cx).colors.danger)
                     .child(e),
             );
         }
-        let on_submit = on_submit.clone();
-        let err = err.clone();
+        let colors = Theme::global(cx).colors;
+        let submit_for_click = submit.clone();
+        let submit_for_key = submit.clone();
         dialog
             .w(px(480.))
             .title(title.clone())
             .child(content)
-            .footer(footer_buttons("确定", false, move |_ev, window, cx| {
-                if !allow_empty && value.trim().is_empty() {
-                    *err.borrow_mut() = Some("内容不能为空".to_string());
-                    window.refresh();
-                    return;
-                }
-                window.close_dialog(cx);
-                on_submit(value.clone(), window, cx);
-            }))
+            .button_props(
+                DialogButtonProps::default()
+                    .on_ok(move |_ev, window, cx| submit_for_key(window, cx)),
+            )
+            .footer(
+                h_flex()
+                    .w_full()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("text-prompt-cancel-btn")
+                            .debug_selector(|| "text-prompt-cancel".to_string())
+                            .px_3()
+                            .py_1p5()
+                            .rounded(px(6.))
+                            .text_size(px(13.))
+                            .text_color(colors.foreground)
+                            .bg(colors.secondary)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(colors.secondary_hover))
+                            .child("Cancel")
+                            .on_click(|_ev, window, cx| window.close_dialog(cx)),
+                    )
+                    .child(
+                        div()
+                            .id("text-prompt-ok-btn")
+                            .debug_selector(|| "text-prompt-ok".to_string())
+                            .px_3()
+                            .py_1p5()
+                            .rounded(px(6.))
+                            .text_size(px(13.))
+                            .text_color(colors.primary_foreground)
+                            .bg(colors.primary)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(colors.primary_hover))
+                            .child("确定")
+                            .on_click(move |_ev, window, cx| {
+                                submit_for_click(window, cx);
+                            }),
+                    ),
+            )
     });
 }
 
@@ -438,12 +477,22 @@ pub fn open_link_editor(
     });
     let on_action = Rc::new(on_action);
     let first = Rc::new(std::cell::Cell::new(true));
+    let apply_shared: DialogOkAction = {
+        let input = input.clone();
+        let on_action = on_action.clone();
+        Rc::new(move |window, cx| {
+            let url = input.read(cx).value().to_string();
+            window.close_dialog(cx);
+            on_action(LinkEditAction::Apply(url), window, cx);
+            false
+        })
+    };
     window.open_dialog(cx, move |dialog, window, cx| {
         if first.replace(false) {
             focus_input(&input, window, cx);
         }
-        let url = input.read(cx).value().to_string();
-        let apply_cb = on_action.clone();
+        let apply_cb = apply_shared.clone();
+        let apply_btn = apply_shared.clone();
         let remove_cb = on_action.clone();
         dialog
             .w(px(460.))
@@ -454,6 +503,9 @@ pub fn open_link_editor(
                     .gap_2()
                     .child(field_label("链接地址", cx))
                     .child(Input::new(&input).w_full()),
+            )
+            .button_props(
+                DialogButtonProps::default().on_ok(move |_ev, window, cx| apply_cb(window, cx)),
             )
             .footer(
                 h_flex()
@@ -483,8 +535,7 @@ pub fn open_link_editor(
                                     .primary()
                                     .label("应用")
                                     .on_click(move |_ev, window, cx| {
-                                        window.close_dialog(cx);
-                                        apply_cb(LinkEditAction::Apply(url.clone()), window, cx);
+                                        apply_btn(window, cx);
                                     }),
                             ),
                     ),

@@ -2338,7 +2338,16 @@ impl SafeWritingView {
                         div()
                             .debug_selector(move || "chat-edit-box".to_string())
                             .w_full()
-                            .child(Textarea::new(&self.chat_edit_input).w_full()),
+                            .font_family(SharedString::from(theme::FONT_FAMILY))
+                            .text_size(px(font_size))
+                            .line_height(px(font_size * 1.5))
+                            .text_color(pal.text_primary)
+                            .child(
+                                Textarea::new(&self.chat_edit_input)
+                                    .w_full()
+                                    .text_size(px(font_size))
+                                    .line_height(px(font_size * 1.5)),
+                            ),
                     )
                     .child(
                         h_flex()
@@ -2570,7 +2579,16 @@ impl SafeWritingView {
                             .flex_1()
                             .min_w_0()
                             .debug_selector(|| "chat-input-field".to_string())
-                            .child(Textarea::new(&self.chat_input).w_full()),
+                            .font_family(SharedString::from(theme::FONT_FAMILY))
+                            .text_size(px(font_size))
+                            .line_height(px(font_size * 1.5))
+                            .text_color(pal.text_primary)
+                            .child(
+                                Textarea::new(&self.chat_input)
+                                    .w_full()
+                                    .text_size(px(font_size))
+                                    .line_height(px(font_size * 1.5)),
+                            ),
                     )
                     .child(
                         div()

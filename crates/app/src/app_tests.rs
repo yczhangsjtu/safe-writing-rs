@@ -932,3 +932,206 @@ fn chat_ui_send_markdown_edit_delete_and_scroll_to_latest_on_open(cx: &mut TestA
         "fresh window chat opens at bottom: offset_y={off2:?} max_y={max2:?}"
     );
 }
+
+#[gpui::test]
+fn new_file_dialog_enter_matches_confirm_button_and_full_flow(cx: &mut TestAppContext) {
+    use gpui::Modifiers;
+    init_test_app(cx);
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
+    let (core, config_path) = make_core_in_dir(&dir);
+    let (view, vcx) = mount_root(cx, core, config_path);
+    draw(vcx);
+
+    // 1. Enter in single text prompt runs submit callback (was closing dialog silently before).
+    let received: std::rc::Rc<std::cell::RefCell<Vec<String>>> =
+        std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let r1 = received.clone();
+    vcx.update(|window, cx| {
+        dialogs::open_text_prompt(
+            window,
+            cx,
+            "Create New File",
+            "File Name",
+            "",
+            "Enter file name...",
+            false,
+            false,
+            move |val, _w, _cx| r1.borrow_mut().push(val),
+        );
+    });
+    vcx.run_until_parked();
+    draw(vcx);
+    let in_b = vcx.debug_bounds("text-prompt-input").unwrap();
+    vcx.simulate_click(in_b.center(), Modifiers::default());
+    vcx.simulate_input("from-enter");
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+    draw(vcx);
+    assert_eq!(received.borrow().as_slice(), &["from-enter".to_string()]);
+    assert!(!vcx.update(|window, cx| window.has_active_dialog(cx)));
+
+    // 2. Clicking "确定" produces identical result.
+    let r2 = received.clone();
+    vcx.update(|window, cx| {
+        dialogs::open_text_prompt(
+            window,
+            cx,
+            "Create New File",
+            "File Name",
+            "",
+            "Enter file name...",
+            false,
+            false,
+            move |val, _w, _cx| r2.borrow_mut().push(val),
+        );
+    });
+    vcx.run_until_parked();
+    draw(vcx);
+    let in_b = vcx.debug_bounds("text-prompt-input").unwrap();
+    vcx.simulate_click(in_b.center(), Modifiers::default());
+    vcx.simulate_input("from-click");
+    let ok_b = vcx.debug_bounds("text-prompt-ok").unwrap();
+    vcx.simulate_click(ok_b.center(), Modifiers::default());
+    vcx.run_until_parked();
+    draw(vcx);
+    assert_eq!(
+        received.borrow().last().map(String::as_str),
+        Some("from-click")
+    );
+
+    // 3. Full New File flow using ONLY Enter: Article (default mode) created.
+    vcx.update(|window, cx| {
+        view.update(cx, |this, cx| this.prompt_new_notebook_flow(window, cx));
+    });
+    vcx.run_until_parked();
+    draw(vcx);
+    let in_b = vcx.debug_bounds("text-prompt-input").unwrap();
+    vcx.simulate_click(in_b.center(), Modifiers::default());
+    vcx.simulate_input("键盘默认文章本");
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+    draw(vcx);
+
+    assert!(
+        vcx.debug_bounds("mode-select-chat").is_some(),
+        "Enter on filename advances to mode/password dialog instead of cancelling"
+    );
+    let pw_b = vcx.debug_bounds("newfile-password-field").unwrap();
+    vcx.simulate_click(pw_b.center(), Modifiers::default());
+    vcx.simulate_input("pw-enter-1");
+    let cf_b = vcx.debug_bounds("newfile-confirm-field").unwrap();
+    vcx.simulate_click(cf_b.center(), Modifiers::default());
+    vcx.simulate_input("pw-enter-1");
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+    draw(vcx);
+
+    assert!(!vcx.update(|window, cx| window.has_active_dialog(cx)));
+    assert!(dir.join("键盘默认文章本.safe").exists());
+    assert_eq!(
+        vcx.update(|_, cx| view.read(cx).core.read(cx).get_file_mode()),
+        FileMode::Article
+    );
+
+    // 4. Full New File flow with Enter: click Chat mode, then Enter in password creates Chat file.
+    vcx.update(|_, cx| {
+        view.update(cx, |this, cx| {
+            this.save(cx).unwrap();
+        });
+    });
+    vcx.update(|window, cx| {
+        view.update(cx, |this, cx| this.prompt_new_notebook_flow(window, cx));
+    });
+    vcx.run_until_parked();
+    draw(vcx);
+    let in_b = vcx.debug_bounds("text-prompt-input").unwrap();
+    vcx.simulate_click(in_b.center(), Modifiers::default());
+    vcx.simulate_input("键盘聊天本");
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+    draw(vcx);
+
+    let chat_b = vcx.debug_bounds("mode-select-chat").unwrap();
+    vcx.simulate_click(chat_b.center(), Modifiers::default());
+    vcx.run_until_parked();
+    draw(vcx);
+    let pw_b = vcx.debug_bounds("newfile-password-field").unwrap();
+    vcx.simulate_click(pw_b.center(), Modifiers::default());
+    vcx.simulate_input("pw-enter-2");
+    let cf_b = vcx.debug_bounds("newfile-confirm-field").unwrap();
+    vcx.simulate_click(cf_b.center(), Modifiers::default());
+    vcx.simulate_input("pw-enter-2");
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+    draw(vcx);
+
+    assert!(!vcx.update(|window, cx| window.has_active_dialog(cx)));
+    assert!(dir.join("键盘聊天本.safe").exists());
+    assert!(vcx.update(|_, cx| view.read(cx).is_chat_mode(cx)));
+}
+
+#[gpui::test]
+fn chat_input_font_size_scales_with_message_font_size(cx: &mut TestAppContext) {
+    init_test_app(cx);
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
+    let (core, config_path) = make_core_in_dir(&dir);
+    let (view, vcx) = mount_root(cx, core, config_path);
+    draw(vcx);
+
+    vcx.update(|_, cx| {
+        view.update(cx, |this, cx| {
+            this.create_and_open_file_with_mode("font-chat", "pw", FileMode::Chat, cx)
+                .unwrap();
+        });
+    });
+    vcx.update(|_, cx| {
+        view.update(cx, |this, cx| {
+            this.core.update(cx, |core, _| {
+                core.update_config_fields(Some(14.0), None, None, None, None)
+                    .unwrap();
+            });
+        });
+    });
+    draw(vcx);
+    draw(vcx);
+    let h14 = vcx.debug_bounds("chat-input-field").unwrap().size.height;
+
+    vcx.update(|_, cx| {
+        view.update(cx, |this, cx| {
+            this.core.update(cx, |core, _| {
+                core.update_config_fields(Some(28.0), None, None, None, None)
+                    .unwrap();
+            });
+        });
+    });
+    draw(vcx);
+    draw(vcx);
+    let h28 = vcx.debug_bounds("chat-input-field").unwrap().size.height;
+
+    let lh28 = vcx.update(|_, cx| view.read(cx).chat_input.read(cx).line_height());
+    // Also compare against 14px line height measured earlier.
+    vcx.update(|_, cx| {
+        view.update(cx, |this, cx| {
+            this.core.update(cx, |core, _| {
+                core.update_config_fields(Some(14.0), None, None, None, None)
+                    .unwrap();
+            });
+        });
+    });
+    draw(vcx);
+    draw(vcx);
+    let lh14 = vcx
+        .update(|_, cx| view.read(cx).chat_input.read(cx).line_height())
+        .unwrap();
+    let lh28 = lh28.unwrap();
+    assert!(
+        lh28 >= gpui::px(40.0) && lh14 < gpui::px(25.0),
+        "input layout line height tracks content font_size: lh14={lh14:?} lh28={lh28:?}"
+    );
+    assert!(
+        h28 > h14 + gpui::px(20.0),
+        "input box height grows: h14={h14:?} h28={h28:?}"
+    );
+}
