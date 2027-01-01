@@ -508,4 +508,55 @@ void main() {
     expect(find.widgetWithIcon(IconButton, Icons.menu_book_outlined), findsNothing);
     await tester.runAsync(() => app.lockNow());
   });
+
+  testWidgets('rename chapter via drawer confirm button, Enter action, and cancel without errors', (tester) async {
+    Future<void> settleReal() => tester.runAsync(() async {
+      for (var i = 0; i < 15; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 40));
+        await tester.pump(const Duration(milliseconds: 40));
+      }
+    });
+    final doc = SafeDocument.article(passages: [
+      PassageData(id: 0, title: '旧第一章', content: '正文一'),
+      PassageData(id: 1, title: '旧第二章', content: '正文二'),
+    ]);
+    await tester.runAsync(() => fileStore.writeEncrypted('改名本', encryptSafeDocument(doc, 'pw')));
+    await tester.runAsync(() => app.unlockManually('改名本', 'pw', savePassword: false));
+    await tester.pumpWidget(MaterialApp(
+      home: EditorScreen(session: app.session!, settings: settingsStore),
+    ));
+    await pumpFrames(tester);
+
+    await tester.tap(find.byKey(const Key('editor-open-drawer-btn')));
+    await pumpFrames(tester);
+    await tester.tap(find.byKey(const ValueKey('chapter-rename-0')));
+    await pumpFrames(tester);
+    expect(find.byKey(const Key('chapter-rename-field')), findsOneWidget);
+    await tester.enterText(find.byKey(const Key('chapter-rename-field')), '全新第一章');
+    await tester.tap(find.byKey(const Key('chapter-rename-confirm')));
+    await settleReal();
+    expect(tester.takeException(), isNull);
+    expect(app.session!.doc.passages[0].title, '全新第一章');
+
+    await tester.tap(find.byKey(const ValueKey('chapter-rename-1')));
+    await pumpFrames(tester);
+    await tester.enterText(find.byKey(const Key('chapter-rename-field')), '全新第二章');
+    await tester.testTextInput.receiveAction(TextInputAction.done);
+    await settleReal();
+    expect(tester.takeException(), isNull);
+    expect(app.session!.doc.passages[1].title, '全新第二章');
+
+    await tester.tap(find.byKey(const ValueKey('chapter-rename-1')));
+    await pumpFrames(tester);
+    await tester.enterText(find.byKey(const Key('chapter-rename-field')), '不应生效');
+    await tester.tap(find.byKey(const Key('chapter-rename-cancel')));
+    await settleReal();
+    expect(tester.takeException(), isNull);
+    expect(app.session!.doc.passages[1].title, '全新第二章');
+
+    final saved = decryptSafeDocument((await fileStore.readEncrypted('改名本'))!, 'pw');
+    expect(saved.passages[0].title, '全新第一章');
+    expect(saved.passages[1].title, '全新第二章');
+    await tester.runAsync(() => app.lockNow());
+  });
 }

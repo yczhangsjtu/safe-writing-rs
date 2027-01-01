@@ -130,31 +130,13 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
 
   Future<void> _renameChapterAt(int targetIndex) async {
     if (targetIndex < 0 || targetIndex >= session.doc.passages.length) return;
-    final ctrl = TextEditingController(text: session.doc.passages[targetIndex].title);
     final name = await showDialog<String>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('重命名章节'),
-        content: TextField(
-          controller: ctrl,
-          autofocus: true,
-          onSubmitted: (v) => Navigator.of(ctx).pop(v),
-          decoration: const InputDecoration(border: OutlineInputBorder()),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(ctx).pop(ctrl.text),
-            child: const Text('确定'),
-          ),
-        ],
+      builder: (_) => _RenameChapterDialog(
+        initialTitle: session.doc.passages[targetIndex].title,
       ),
     );
-    ctrl.dispose();
-    if (name != null && name.trim().isNotEmpty) {
+    if (name != null && name.trim().isNotEmpty && !session.isLocked) {
       session.updatePassageTitle(targetIndex, name.trim());
       await session.saveNow();
       if (mounted) setState(() {});
@@ -231,6 +213,7 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
                         style: const TextStyle(fontFamily: kFontFamily, fontSize: 15),
                       ),
                       trailing: IconButton(
+                        key: ValueKey('chapter-rename-$i'),
                         icon: const Icon(Icons.edit_outlined, size: 18),
                         onPressed: () => _renameChapterAt(i),
                       ),
@@ -325,6 +308,53 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
                 ),
               ),
             ),
+    );
+  }
+}
+
+class _RenameChapterDialog extends StatefulWidget {
+  final String initialTitle;
+
+  const _RenameChapterDialog({required this.initialTitle});
+
+  @override
+  State<_RenameChapterDialog> createState() => _RenameChapterDialogState();
+}
+
+class _RenameChapterDialogState extends State<_RenameChapterDialog> {
+  late final TextEditingController _ctrl = TextEditingController(text: widget.initialTitle);
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  void _submit() => Navigator.of(context).pop(_ctrl.text);
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('重命名章节'),
+      content: TextField(
+        key: const Key('chapter-rename-field'),
+        controller: _ctrl,
+        autofocus: true,
+        onSubmitted: (_) => _submit(),
+        decoration: const InputDecoration(border: OutlineInputBorder()),
+      ),
+      actions: [
+        TextButton(
+          key: const Key('chapter-rename-cancel'),
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          key: const Key('chapter-rename-confirm'),
+          onPressed: _submit,
+          child: const Text('确定'),
+        ),
+      ],
     );
   }
 }

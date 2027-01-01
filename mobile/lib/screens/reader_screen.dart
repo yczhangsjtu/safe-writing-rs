@@ -2,7 +2,6 @@ import 'dart:async';
 
 import 'package:flutter/material.dart'; // ignore: deprecated_member_use
 import 'package:flutter/services.dart';
-import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 
 import '../core/settings_store.dart';
 import '../session/vault_session.dart';
@@ -23,11 +22,11 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
   List<ReaderPage> _pages = const [];
   PageController? _pageController;
   int _pageIndex = 0;
+  int _initialSavedPage = 0;
+  bool _posLoaded = false;
   bool _chromeVisible = false;
-  bool _ready = false;
   double _fontSize = 20;
-  Timer? _posDebounce;
-  bool _sizeInitialized = false;
+  String? _pagesKey;
 
   VaultSession get session => widget.session;
 
@@ -45,38 +44,45 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     WidgetsBinding.instance.addObserver(this);
     session.enterReadOnlyAndClearPassword();
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+    _loadPosition();
   }
 
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    if (_sizeInitialized) return;
-    _sizeInitialized = true;
-    _pages = _computePages();
-    _initPosition();
-  }
-
-  List<ReaderPage> _computePages() {
-    final size = MediaQuery.sizeOf(context);
-    return paginatePassages(
-      passages: session.doc.passages,
-      pageWidth: size.width,
-      pageHeight: size.height,
-      fontSize: _fontSize,
-    );
-  }
-
-  Future<void> _initPosition() async {
+  Future<void> _loadPosition() async {
     final pos = await widget.settings.loadReadPosition(session.bareName);
     if (!mounted) return;
-    final maxIdx = _pages.length - 1;
-    final initial = (pos?.passageIndex ?? 0).clamp(0, maxIdx);
     setState(() {
-      _pageIndex = initial;
-      _pageController = PageController(initialPage: initial);
-      _ready = true;
+      _initialSavedPage = (pos?.passageIndex ?? 0).clamp(0, 1 << 30);
+      _pageIndex = _initialSavedPage;
+      _posLoaded = true;
+      _pagesKey = null;
     });
-    _savePositionNow();
+  }
+
+  void _ensurePagesFor(Size area) {
+    final key = '${area.width.toStringAsFixed(1)}x${area.height.toStringAsFixed(1)}|${_fontSize.toStringAsFixed(1)}';
+    if (_pagesKey == key && _pageController != null) return;
+    final firstTime = _pagesKey == null && _pageController == null;
+    final keepPage = _pageIndex;
+    final newPages = paginatePassages(
+      passages: session.doc.passages,
+      pageWidth: area.width,
+      pageHeight: area.height,
+      fontSize: _fontSize,
+      textScaler: MediaQuery.textScalerOf(context),
+      imagesByDigest: session.doc.imagesByDigest,
+    );
+    final target = (firstTime ? _initialSavedPage : keepPage).clamp(0, newPages.length - 1);
+    final oldPc = _pageController;
+    _pages = newPages;
+    _pagesKey = key;
+    _pageController = PageController(initialPage: target);
+    _pageIndex = target;
+    if (oldPc != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        oldPc.dispose();
+        if (mounted) setState(() {});
+      });
+    }
   }
 
   void _goToPage(int target, {bool animate = true}) {
@@ -95,7 +101,6 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
   }
 
   void _onPageChanged(int index) {
-    _posDebounce?.cancel();
     setState(() {
       _pageIndex = index;
       _chromeVisible = false;
@@ -116,37 +121,22 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     );
   }
 
-  Future<void> _changeFontSize(double delta) async {
+  void _changeFontSize(double delta) {
     final next = (_fontSize + delta).clamp(15.0, 30.0);
     if (next == _fontSize) return;
-    _posDebounce?.cancel();
     _savePositionNow();
-    final oldPage = _pageIndex;
-    setState(() {
-      _fontSize = next;
-      _pages = _computePages();
-      final target = oldPage.clamp(0, _pages.length - 1);
-      final oldPc = _pageController;
-      _pageIndex = target;
-      _pageController = PageController(initialPage: target);
-      if (oldPc != null) {
-        WidgetsBinding.instance.addPostFrameCallback((_) => oldPc.dispose());
-      }
-    });
-    _savePositionNow();
+    setState(() => _fontSize = next);
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.paused || state == AppLifecycleState.inactive) {
-      _posDebounce?.cancel();
       _savePositionNow();
     }
   }
 
   @override
   void dispose() {
-    _posDebounce?.cancel();
     _savePositionNow();
     WidgetsBinding.instance.removeObserver(this);
     _pageController?.dispose();
@@ -154,17 +144,50 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     super.dispose();
   }
 
-  void _onTapUp(TapUpDetails details) {
-    if (!_ready) return;
-    final w = MediaQuery.sizeOf(context).width;
+  void _onTapUp(TapUpDetails details, double width) {
+    if (!_posLoaded) return;
     final dx = details.localPosition.dx;
-    if (dx < w * 0.25) {
+    if (dx < width * 0.25) {
       _goToPage(_pageIndex - 1);
-    } else if (dx > w * 0.75) {
+    } else if (dx > width * 0.75) {
       _goToPage(_pageIndex + 1);
     } else {
       setState(() => _chromeVisible = !_chromeVisible);
     }
+  }
+
+  List<Widget> _buildPageItems(ReaderPage p) {
+    final out = <Widget>[];
+    for (final it in p.items) {
+      if (it is ReaderLine) {
+        out.add(SizedBox(
+          height: it.heightPx,
+          width: double.infinity,
+          child: Text(
+            it.text,
+            style: it.style.copyWith(color: _paperFg),
+            strutStyle: it.strutStyle,
+            textScaler: it.textScaler,
+            maxLines: 1,
+            softWrap: false,
+            overflow: TextOverflow.visible,
+            textHeightBehavior: const TextHeightBehavior(
+              applyHeightToFirstAscent: false,
+              applyHeightToLastDescent: false,
+            ),
+          ),
+        ));
+      } else if (it is ReaderGap) {
+        out.add(SizedBox(height: it.heightPx, width: double.infinity));
+      } else if (it is ReaderImageBox) {
+        out.add(SizedBox(
+          height: it.heightPx,
+          width: double.infinity,
+          child: Image.memory(it.bytes, fit: BoxFit.contain),
+        ));
+      }
+    }
+    return out;
   }
 
   @override
@@ -172,56 +195,52 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     final chromeBg = Theme.of(context).brightness == Brightness.dark
         ? const Color(0xEE222222)
         : const Color(0xF5F5F5F5);
-    final pc = _pageController;
-    final images = session.doc.imagesByDigest;
-    final currentPage = _pages.isNotEmpty ? _pages[_pageIndex.clamp(0, _pages.length - 1)] : null;
+    final currentPage = (_pages.isNotEmpty && _pageIndex >= 0 && _pageIndex < _pages.length)
+        ? _pages[_pageIndex]
+        : null;
 
     return Scaffold(
       backgroundColor: _paperBg,
       body: Stack(
         children: [
-          if (pc == null || _pages.isEmpty)
+          if (!_posLoaded)
             const Center(child: CircularProgressIndicator())
           else
-            GestureDetector(
-              behavior: HitTestBehavior.opaque,
-              onTapUp: _onTapUp,
-              child: PageView.builder(
-                key: const Key('reader-page-view'),
-                controller: pc,
-                itemCount: _pages.length,
-                onPageChanged: _onPageChanged,
-                itemBuilder: (context, idx) {
-                  final p = _pages[idx];
-                  return Padding(
-                    key: ValueKey('reader-page-$idx'),
-                    padding: const EdgeInsets.fromLTRB(26, 46, 26, 46),
-                    child: Align(
-                      alignment: Alignment.topLeft,
-                      child: ClipRect(
-                        child: MarkdownBody(
-                          data: p.markdown,
-                          shrinkWrap: true,
-                          selectable: false,
-                          styleSheet: buildMarkdownStyleSheet(
-                            context,
-                            fontSize: _fontSize,
-                            textColor: _paperFg,
-                          ),
-                          imageBuilder: buildDigestImageBuilder(images),
-                          onTapLink: onMarkdownLinkTap,
+            LayoutBuilder(
+              builder: (context, constraints) {
+                final area = Size(constraints.maxWidth, constraints.maxHeight);
+                _ensurePagesFor(area);
+                final pc = _pageController;
+                if (pc == null || _pages.isEmpty) {
+                  return const Center(child: CircularProgressIndicator());
+                }
+                return GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTapUp: (d) => _onTapUp(d, area.width),
+                  child: PageView.builder(
+                    key: const Key('reader-page-view'),
+                    controller: pc,
+                    itemCount: _pages.length,
+                    onPageChanged: _onPageChanged,
+                    itemBuilder: (context, idx) {
+                      return Padding(
+                        key: ValueKey('reader-page-$idx'),
+                        padding: const EdgeInsets.fromLTRB(26, 44, 26, 52),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: _buildPageItems(_pages[idx]),
                         ),
-                      ),
-                    ),
-                  );
-                },
-              ),
+                      );
+                    },
+                  ),
+                );
+              },
             ),
-          if (_ready && _pages.isNotEmpty)
+          if (_posLoaded && _pages.isNotEmpty)
             Positioned(
               left: 0,
               right: 0,
-              bottom: 10,
+              bottom: 8,
               child: IgnorePointer(
                 child: Center(
                   child: Text(
