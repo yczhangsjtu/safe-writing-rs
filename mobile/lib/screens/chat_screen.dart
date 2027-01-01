@@ -21,6 +21,9 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   int? _editingId;
   late final TextEditingController _editCtrl;
   bool _sending = false;
+  bool _stickToBottom = true;
+  double _lastViewInsetBottom = -1;
+  bool _bottomJumpScheduled = false;
 
   VaultSession get session => widget.session;
 
@@ -29,6 +32,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _editCtrl = TextEditingController();
+    _scrollCtrl.addListener(_onScrollChanged);
     session.addListener(_onSessionChanged);
     // Open at latest (bottom) message after layout settles.
     WidgetsBinding.instance.addPostFrameCallback((_) => _jumpToBottom());
@@ -40,6 +44,76 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   void _onSessionChanged() {
     if (!mounted) return;
     setState(() {});
+  }
+
+  void _onScrollChanged() {
+    if (!_scrollCtrl.hasClients) return;
+    final pos = _scrollCtrl.position;
+    final atBottom = pos.pixels >= pos.maxScrollExtent - 4.0;
+    if (atBottom != _stickToBottom) {
+      _stickToBottom = atBottom;
+    }
+  }
+
+  void _scheduleStickToBottom() {
+    if (_bottomJumpScheduled) return;
+    _bottomJumpScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _bottomJumpScheduled = false;
+      if (mounted && _stickToBottom) _jumpToBottom();
+    });
+  }
+
+  @override
+  void didChangeMetrics() {
+    if (_stickToBottom) {
+      _scheduleStickToBottom();
+      Future<void>.delayed(const Duration(milliseconds: 250), () {
+        if (mounted && _stickToBottom) _jumpToBottom();
+      });
+    }
+  }
+
+  Future<void> _showMessageMenu(ChatMsgData msg, Offset globalPos) async {
+    final action = await showMenu<String>(
+      context: context,
+      position: RelativeRect.fromLTRB(
+        globalPos.dx,
+        globalPos.dy,
+        globalPos.dx + 1,
+        globalPos.dy + 1,
+      ),
+      items: [
+        const PopupMenuItem<String>(
+          key: Key('chat-menu-edit'),
+          value: 'edit',
+          child: Row(
+            children: [
+              Icon(Icons.edit_outlined, size: 18),
+              SizedBox(width: 10),
+              Text('编辑'),
+            ],
+          ),
+        ),
+        PopupMenuItem<String>(
+          key: const Key('chat-menu-delete'),
+          value: 'delete',
+          child: Row(
+            children: [
+              Icon(Icons.delete_outline, size: 18, color: Colors.red.shade700),
+              const SizedBox(width: 10),
+              Text('删除', style: TextStyle(color: Colors.red.shade700)),
+            ],
+          ),
+        ),
+      ],
+    );
+    if (!mounted || action == null || session.isLocked) return;
+    if (action == 'edit') {
+      _startEdit(msg);
+    } else if (action == 'delete') {
+      await _confirmDelete(msg.id);
+    }
   }
 
   void _jumpToBottom() {
@@ -92,8 +166,9 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       ),
     );
     if (ok == true && !session.isLocked) {
+      final keepBottom = _stickToBottom;
       await session.deleteChatMessage(id);
-      _scrollToBottomSoon();
+      if (keepBottom) _scrollToBottomSoon();
     }
   }
 
@@ -136,90 +211,64 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     return Card(
       margin: const EdgeInsets.symmetric(vertical: 4),
       elevation: 0.5,
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                Expanded(
-                  child: Text(
-                    formatTimestamp(msg.timestamp),
-                    style: TextStyle(fontSize: 11, color: Colors.grey.shade600),
-                  ),
-                ),
-                if (!isEditing) ...[
-                  InkWell(
-                    key: ValueKey('chat-edit-${msg.id}'),
-                    onTap: () => _startEdit(msg),
-                    child: const Padding(
-                      padding: EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                      child: Text('编辑', style: TextStyle(fontSize: 12)),
-                    ),
-                  ),
-                  InkWell(
-                    key: ValueKey('chat-delete-${msg.id}'),
-                    onTap: () => _confirmDelete(msg.id),
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 6,
-                        vertical: 2,
-                      ),
-                      child: Text(
-                        '删除',
-                        style: TextStyle(
-                          fontSize: 12,
-                          color: Colors.red.shade700,
-                        ),
-                      ),
-                    ),
-                  ),
-                ],
-              ],
-            ),
-            const SizedBox(height: 4),
-            if (isEditing)
-              Column(
-                children: [
-                  TextField(
-                    key: ValueKey('chat-edit-field-${msg.id}'),
-                    controller: _editCtrl,
-                    minLines: 2,
-                    maxLines: 8,
-                    decoration: const InputDecoration(
-                      border: OutlineInputBorder(),
-                      isDense: true,
-                    ),
-                  ),
-                  const SizedBox(height: 6),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.end,
-                    children: [
-                      TextButton(
-                        onPressed: () => setState(() => _editingId = null),
-                        child: const Text('取消'),
-                      ),
-                      FilledButton(
-                        onPressed: () => _saveEdit(msg.id),
-                        child: const Text('保存'),
-                      ),
-                    ],
-                  ),
-                ],
-              )
-            else
-              MarkdownBody(
-                data: msg.content,
-                styleSheet: buildMarkdownStyleSheet(context, fontSize: 17),
-                imageBuilder: buildDigestImageBuilder(
-                  session.doc.imagesByDigest,
-                ),
-                onTapLink: onMarkdownLinkTap,
-                selectable: true,
-                shrinkWrap: true,
+      child: GestureDetector(
+        key: ValueKey('chat-msg-card-${msg.id}'),
+        behavior: HitTestBehavior.opaque,
+        onLongPressStart: isEditing
+            ? null
+            : (details) => _showMessageMenu(msg, details.globalPosition),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                formatTimestamp(msg.timestamp),
+                style: TextStyle(fontSize: 11, color: Colors.grey.shade600),
               ),
-          ],
+              const SizedBox(height: 4),
+              if (isEditing)
+                Column(
+                  children: [
+                    TextField(
+                      key: ValueKey('chat-edit-field-${msg.id}'),
+                      controller: _editCtrl,
+                      minLines: 2,
+                      maxLines: 8,
+                      decoration: const InputDecoration(
+                        border: OutlineInputBorder(),
+                        isDense: true,
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.end,
+                      children: [
+                        TextButton(
+                          onPressed: () => setState(() => _editingId = null),
+                          child: const Text('取消'),
+                        ),
+                        FilledButton(
+                          onPressed: () => _saveEdit(msg.id),
+                          child: const Text('保存'),
+                        ),
+                      ],
+                    ),
+                  ],
+                )
+              else
+                MarkdownBody(
+                  data: msg.content,
+                  styleSheet: buildMarkdownStyleSheet(context, fontSize: 17),
+                  imageBuilder: buildDigestImageBuilder(
+                    session.doc.imagesByDigest,
+                  ),
+                  onTapLink: onMarkdownLinkTap,
+                  selectable: true,
+                  shrinkWrap: true,
+                ),
+            ],
+          ),
         ),
       ),
     );
@@ -227,6 +276,14 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
 
   @override
   Widget build(BuildContext context) {
+    final viewInsetBottom = MediaQuery.viewInsetsOf(context).bottom;
+    if (_lastViewInsetBottom >= 0 &&
+        viewInsetBottom != _lastViewInsetBottom &&
+        _stickToBottom) {
+      _scheduleStickToBottom();
+    }
+    _lastViewInsetBottom = viewInsetBottom;
+
     return CallbackShortcuts(
       bindings: {
         const SingleActivator(LogicalKeyboardKey.enter, control: true): _send,
