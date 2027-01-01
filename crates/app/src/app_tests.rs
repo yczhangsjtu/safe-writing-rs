@@ -2225,3 +2225,40 @@ fn import_modal_wheel_scrolls_modal_list_not_background_editor(cx: &mut TestAppC
         "background editor must NOT scroll behind modal"
     );
 }
+
+#[test]
+fn linux_desktop_entry_installs_icon_and_preserves_mtime() {
+    let tmp = tempfile::tempdir().unwrap();
+    let exec = tmp.path().join("bin dir/safe-writing-$test");
+    let (desktop_path, changed_first) =
+        crate::install_linux_desktop_entry(tmp.path(), &exec).unwrap();
+    assert!(changed_first);
+    assert!(desktop_path.ends_with("applications/safe-writing.desktop"));
+
+    let content = std::fs::read_to_string(&desktop_path).unwrap();
+    assert!(content.contains("StartupWMClass=safe-writing\n"));
+    assert!(!content.contains(r#"Exec="/tmp/""#));
+    let expected_exec = crate::desktop_exec_arg(&exec);
+    assert!(expected_exec.starts_with('"') && expected_exec.ends_with('"'));
+    assert!(expected_exec.contains(r"\$test"));
+    assert!(content.contains(&format!("Exec={expected_exec}\n")));
+
+    let icon_path = tmp
+        .path()
+        .join("icons/hicolor/512x512/apps/safe-writing.png");
+    let expected_icon: &[u8] = include_bytes!("../assets/icon.png");
+    assert_eq!(std::fs::read(&icon_path).unwrap(), expected_icon);
+
+    let mtime1 = std::fs::metadata(&desktop_path)
+        .unwrap()
+        .modified()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let (_, changed_second) = crate::install_linux_desktop_entry(tmp.path(), &exec).unwrap();
+    assert!(!changed_second);
+    let mtime2 = std::fs::metadata(&desktop_path)
+        .unwrap()
+        .modified()
+        .unwrap();
+    assert_eq!(mtime1, mtime2);
+}

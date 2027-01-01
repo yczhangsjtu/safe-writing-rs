@@ -4049,6 +4049,78 @@ pub fn run_from_args() -> std::process::ExitCode {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn desktop_exec_arg(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    if raw
+        .chars()
+        .any(|c| c.is_whitespace() || matches!(c, '"' | '`' | '$' | '\\'))
+    {
+        let mut out = String::from("\"");
+        for ch in raw.chars() {
+            if matches!(ch, '"' | '`' | '$' | '\\') {
+                out.push('\\');
+            }
+            out.push(ch);
+        }
+        out.push('"');
+        out
+    } else {
+        raw.into_owned()
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn write_if_changed(path: &Path, contents: &[u8]) -> std::io::Result<bool> {
+    if let Ok(existing) = std::fs::read(path)
+        && existing == contents
+    {
+        return Ok(false);
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    std::fs::write(&tmp, contents)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(true)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn install_linux_desktop_entry(
+    data_home: &Path,
+    exec_path: &Path,
+) -> std::io::Result<(PathBuf, bool)> {
+    let icon_path = data_home.join("icons/hicolor/512x512/apps/safe-writing.png");
+    let icon_bytes: &[u8] = include_bytes!("../assets/icon.png");
+    write_if_changed(&icon_path, icon_bytes)?;
+
+    let entry = format!(
+        "[Desktop Entry]\nType=Application\nName=Safe Writing\nExec={}\nIcon={}\nTerminal=false\nStartupNotify=false\nStartupWMClass=safe-writing\nCategories=Office;Utility;\n",
+        desktop_exec_arg(exec_path),
+        icon_path.display()
+    );
+    let desktop_path = data_home.join("applications/safe-writing.desktop");
+    let changed = write_if_changed(&desktop_path, entry.as_bytes())?;
+    Ok((desktop_path, changed))
+}
+
+#[cfg(target_os = "linux")]
+fn ensure_linux_dock_icon() {
+    let data_home = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")));
+    let Some(data_home) = data_home else {
+        return;
+    };
+    if let Ok(exe) = std::env::current_exe()
+        && let Err(e) = install_linux_desktop_entry(&data_home, &exe)
+    {
+        eprintln!("desktop icon install warning: {e}");
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn set_dock_icon() {
     use objc2::{AnyThread as _, MainThreadMarker};
@@ -4094,6 +4166,8 @@ pub fn run(opts: LaunchOptions) -> bool {
             gpui_kit::init(cx);
             #[cfg(target_os = "macos")]
             set_dock_icon();
+            #[cfg(target_os = "linux")]
+            ensure_linux_dock_icon();
             if let Err(e) = register_app_fonts(cx) {
                 eprintln!("font registration warning: {e}");
             }
@@ -4108,6 +4182,10 @@ pub fn run(opts: LaunchOptions) -> bool {
             )));
             options.window_min_size = Some(size(px(960.), px(600.)));
             options.app_id = Some("safe-writing".to_string());
+            #[cfg(target_os = "linux")]
+            if let Ok(img) = image::load_from_memory(include_bytes!("../assets/icon.png")) {
+                options.icon = Some(Arc::new(img.to_rgba8()));
+            }
             if let Some(tb) = options.titlebar.as_mut() {
                 tb.title = Some("Safe Writing".into());
             }
