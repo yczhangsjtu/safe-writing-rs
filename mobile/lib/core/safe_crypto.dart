@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:math';
-import 'dart:typed_data';
+
+import 'package:flutter/services.dart';
 
 import 'package:crypto/crypto.dart' as crypto;
 import 'package:pointycastle/api.dart';
@@ -23,6 +24,33 @@ class SafeCryptoException implements Exception {
 
 Uint8List deriveKey(String password) =>
     deriveKeyForSalt(password, 'safe_write', 100, 16);
+
+typedef KdfAsyncFn = Future<Uint8List> Function(String password, String salt, int iterations, int keyLength);
+
+/// Offloads PIN KDF to native Android PBKDF2WithHmacSHA256 on a background thread when available,
+/// falling back to pure Dart PBKDF2 with identical parameters (same salt string UTF-8 bytes).
+Future<Uint8List> deriveKeyForSaltAsync(String password, String salt, int iterations, int keyLength) async {
+  try {
+    const ch = MethodChannel('safe_writing/native');
+    final res = await ch.invokeMethod<Map<dynamic, dynamic>?>('pbkdf2Sha256', {
+      'password': password,
+      'salt': salt,
+      'iterations': iterations,
+      'key_len': keyLength,
+    }).timeout(const Duration(milliseconds: 300));
+    if (res != null && res['success'] == true) {
+      final hex = res['key_hex'] as String;
+      final out = Uint8List(hex.length ~/ 2);
+      for (var i = 0; i < out.length; i++) {
+        out[i] = int.parse(hex.substring(i * 2, i * 2 + 2), radix: 16);
+      }
+      return out;
+    }
+  } catch (_) {
+    // Fallback for non-Android hosts or tests without native plugin.
+  }
+  return deriveKeyForSalt(password, salt, iterations, keyLength);
+}
 
 Uint8List deriveKeyForSalt(String password, String salt, int iterations, int keyLength) {
   final kdf = PBKDF2KeyDerivator(HMac(SHA256Digest(), 64));

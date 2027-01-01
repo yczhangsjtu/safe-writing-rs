@@ -7,11 +7,10 @@ import 'core/file_store.dart';
 import 'core/prefs_store.dart';
 import 'core/settings_store.dart';
 import 'screens/file_list_screen.dart';
-import 'ui/markdown_common.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  await SystemChrome.setPreferredOrientations([
+  SystemChrome.setPreferredOrientations([
     DeviceOrientation.portraitUp,
     DeviceOrientation.portraitDown,
   ]);
@@ -68,13 +67,11 @@ class _SafeWritingMobileAppState extends State<SafeWritingMobileApp>
         useMaterial3: true,
         colorSchemeSeed: schemeSeed,
         brightness: Brightness.light,
-        fontFamily: kFontFamily,
       ),
       darkTheme: ThemeData(
         useMaterial3: true,
         colorSchemeSeed: schemeSeed,
         brightness: Brightness.dark,
-        fontFamily: kFontFamily,
       ),
       themeMode: ThemeMode.system,
       home: FileListScreen(app: widget.app),

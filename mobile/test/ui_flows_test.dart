@@ -98,6 +98,7 @@ void main() {
       credentials: credStore,
       settings: settingsStore,
       teeBridge: FakeTeeKeyBridge(),
+      kdf: (pw, s, it, l) async => deriveKeyForSalt(pw, s, it, l),
     );
   });
 

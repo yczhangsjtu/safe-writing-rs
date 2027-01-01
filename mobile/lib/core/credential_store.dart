@@ -80,8 +80,8 @@ class CredentialStore {
       _backend.read(_keyFor(bareName));
 
   Future<bool> hasSavedPassword(String bareName) async {
-    final v = await _backend.read(_keyFor(bareName));
-    return v != null && v.isNotEmpty;
+    final idx = (await _prefs.getStringList(_indexKey)) ?? <String>[];
+    return idx.contains(bareName);
   }
 
   /// Deletes password from Keystore-backed storage and verifies it is gone.

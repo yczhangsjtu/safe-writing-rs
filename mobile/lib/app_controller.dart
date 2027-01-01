@@ -39,12 +39,14 @@ class AppController extends ChangeNotifier {
     required this.settings,
     TeeKeyBridge? teeBridge,
     AppPinStore? appPinStore,
+    KdfAsyncFn? kdf,
     AppPinVerifyDialogFn? pinVerifyDialog,
     AppPinCollectDialogFn? pinCollectDialog,
-  })  : appPinStore = appPinStore ?? AppPinStore(credentials.storageBackend),
+  })  : appPinStore = appPinStore ?? AppPinStore(credentials.storageBackend, kdf: kdf),
         passwordVault = ProtectedPasswordVault(
           credentials: credentials,
           bridge: teeBridge ?? NativeTeeKeyBridge(),
+          kdf: kdf,
         ) {
     unlocker = SavedPasswordUnlocker(
       passwordVault,

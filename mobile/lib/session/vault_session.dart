@@ -68,12 +68,24 @@ class VaultSession extends ChangeNotifier {
 
   int addPassage(String title) {
     _assertWritable();
-    final clean = title.trim().isEmpty ? '未命名章节' : title.trim();
+    final clean = title.trim().isEmpty ? timestampPassageTitle() : title.trim();
     doc.passages.add(PassageData(id: doc.nextId, title: clean, content: ''));
     final idx = doc.passages.length - 1;
     doc.nextId++;
     _markEdited(immediate: true);
     return idx;
+  }
+
+  /// Reorders passages; newIndex follows Flutter's adjusted onReorderItem convention.
+  void reorderPassages(int oldIndex, int newIndex) {
+    _assertWritable();
+    final len = doc.passages.length;
+    if (oldIndex < 0 || oldIndex >= len) return;
+    final clampedNew = newIndex.clamp(0, len - 1);
+    if (oldIndex == clampedNew) return;
+    final item = doc.passages.removeAt(oldIndex);
+    doc.passages.insert(clampedNew, item);
+    _markEdited(immediate: true);
   }
 
   void removePassage(int index) {

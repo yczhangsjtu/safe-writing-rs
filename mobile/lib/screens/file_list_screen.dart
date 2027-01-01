@@ -112,7 +112,7 @@ class _FileListScreenState extends State<FileListScreen> {
       await Navigator.of(context).push(
         MaterialPageRoute(builder: (_) => ChatScreen(session: session)),
       );
-      app.refreshFiles();
+      await _refreshAll();
       return;
     }
 
@@ -156,7 +156,7 @@ class _FileListScreenState extends State<FileListScreen> {
         MaterialPageRoute(builder: (_) => EditorScreen(session: app.session!, settings: app.settings)),
       );
     }
-    app.refreshFiles();
+    await _refreshAll();
   }
 
   Future<void> _showNewFileDialog() async {
@@ -195,7 +195,7 @@ class _FileListScreenState extends State<FileListScreen> {
     final doc = SafeDocument(
       mode: DocMode.article,
       nextId: 1,
-      passages: [PassageData(id: 0, title: '第一章', content: '')],
+      passages: [PassageData(id: 0, title: timestampPassageTitle(), content: '')],
     );
     return encryptSafeDocument(doc, password);
   }
@@ -326,10 +326,13 @@ class _FileListScreenState extends State<FileListScreen> {
         return Scaffold(
           appBar: AppBar(
             title: Row(
+              mainAxisSize: MainAxisSize.min,
               children: [
                 Image.asset('assets/icon/app_icon.png', width: 28, height: 28),
                 const SizedBox(width: 10),
-                const Text('Safe Writing'),
+                const Flexible(
+                  child: Text('Safe Writing', maxLines: 1, overflow: TextOverflow.ellipsis),
+                ),
               ],
             ),
             actions: [
@@ -464,9 +467,15 @@ class _NewFileDialogState extends State<_NewFileDialog> {
 
   @override
   Widget build(BuildContext context) {
+    const inputDecoBorder = OutlineInputBorder();
     return AlertDialog(
-      title: const Text('新建加密文件'),
+      insetPadding: const EdgeInsets.fromLTRB(20, 12, 20, 12),
+      titlePadding: const EdgeInsets.fromLTRB(20, 14, 20, 0),
+      contentPadding: const EdgeInsets.fromLTRB(20, 10, 20, 4),
+      actionsPadding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+      title: const Text('新建加密文件', style: TextStyle(fontSize: 18)),
       content: SingleChildScrollView(
+        key: const Key('new-file-scroll'),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
@@ -476,26 +485,34 @@ class _NewFileDialogState extends State<_NewFileDialog> {
               autofocus: true,
               textInputAction: TextInputAction.next,
               decoration: const InputDecoration(
-                labelText: '文件名（不含 .safe）',
-                border: OutlineInputBorder(),
+                labelText: '文件名',
+                border: inputDecoBorder,
+                isDense: true,
+                contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
               ),
             ),
-            const SizedBox(height: 14),
-            const Align(
-              alignment: Alignment.centerLeft,
-              child: Text('文件模式', style: TextStyle(fontSize: 13)),
-            ),
-            const SizedBox(height: 6),
-            SegmentedButton<DocMode>(
+            const SizedBox(height: 8),
+            Row(
               key: const Key('new-file-mode-segmented'),
-              segments: const [
-                ButtonSegment(value: DocMode.article, label: Text('文章模式')),
-                ButtonSegment(value: DocMode.chat, label: Text('聊天模式')),
+              children: [
+                Expanded(
+                  child: _ModeChoiceButton(
+                    label: '文章模式',
+                    selected: _mode == DocMode.article,
+                    onTap: () => setState(() => _mode = DocMode.article),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: _ModeChoiceButton(
+                    label: '聊天模式',
+                    selected: _mode == DocMode.chat,
+                    onTap: () => setState(() => _mode = DocMode.chat),
+                  ),
+                ),
               ],
-              selected: {_mode},
-              onSelectionChanged: (set) => setState(() => _mode = set.first),
             ),
-            const SizedBox(height: 12),
+            const SizedBox(height: 8),
             TextField(
               key: const Key('new-file-pw1-field'),
               controller: _pw1Ctrl,
@@ -503,10 +520,12 @@ class _NewFileDialogState extends State<_NewFileDialog> {
               textInputAction: TextInputAction.next,
               decoration: const InputDecoration(
                 labelText: '密码',
-                border: OutlineInputBorder(),
+                border: inputDecoBorder,
+                isDense: true,
+                contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
               ),
             ),
-            const SizedBox(height: 10),
+            const SizedBox(height: 8),
             TextField(
               key: const Key('new-file-pw2-field'),
               controller: _pw2Ctrl,
@@ -515,16 +534,20 @@ class _NewFileDialogState extends State<_NewFileDialog> {
               onSubmitted: (_) => _submit(),
               decoration: const InputDecoration(
                 labelText: '确认密码',
-                border: OutlineInputBorder(),
+                border: inputDecoBorder,
+                isDense: true,
+                contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
               ),
             ),
-            if (_error != null) ...[
-              const SizedBox(height: 10),
-              Text(_error!, style: TextStyle(color: Colors.red.shade700, fontSize: 13)),
-            ],
-            const SizedBox(height: 4),
+            if (_error != null)
+              Padding(
+                padding: const EdgeInsets.only(top: 6),
+                child: Text(_error!, style: TextStyle(color: Colors.red.shade700, fontSize: 12)),
+              ),
             CheckboxListTile(
               key: const Key('new-file-save-pw-checkbox'),
+              dense: true,
+              visualDensity: VisualDensity.compact,
               contentPadding: EdgeInsets.zero,
               value: _savePw,
               onChanged: (v) => setState(() => _savePw = v ?? false),
@@ -537,11 +560,13 @@ class _NewFileDialogState extends State<_NewFileDialog> {
       actions: [
         TextButton(
           key: const Key('new-file-cancel-btn'),
+          style: TextButton.styleFrom(minimumSize: const Size(64, 36)),
           onPressed: () => Navigator.of(context).pop(),
           child: const Text('取消'),
         ),
         FilledButton(
           key: const Key('new-file-create-btn'),
+          style: FilledButton.styleFrom(minimumSize: const Size(72, 36)),
           onPressed: _submit,
           child: const Text('创建'),
         ),
@@ -648,6 +673,54 @@ class _PasswordPromptDialogState extends State<_PasswordPromptDialog> {
           child: const Text('打开'),
         ),
       ],
+    );
+  }
+}
+
+class _ModeChoiceButton extends StatelessWidget {
+  final String label;
+  final bool selected;
+  final VoidCallback onTap;
+
+  const _ModeChoiceButton({
+    required this.label,
+    required this.selected,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final bg = selected ? scheme.primaryContainer : scheme.surfaceContainerHighest;
+    final fg = selected ? scheme.onPrimaryContainer : scheme.onSurface;
+    return Material(
+      color: bg,
+      borderRadius: BorderRadius.circular(10),
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(10),
+        child: Container(
+          height: 40,
+          alignment: Alignment.center,
+          padding: EdgeInsets.zero,
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(
+              color: selected ? scheme.primary : scheme.outlineVariant,
+              width: selected ? 1.2 : 1.0,
+            ),
+          ),
+          child: Center(
+            child: Text(
+              label,
+              textAlign: TextAlign.center,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(fontSize: 14, fontWeight: selected ? FontWeight.w600 : FontWeight.w400, color: fg),
+            ),
+          ),
+        ),
+      ),
     );
   }
 }

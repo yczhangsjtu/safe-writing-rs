@@ -19,6 +19,8 @@ import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.PBEKeySpec
+import javax.crypto.SecretKeyFactory
 
 class MainActivity : FlutterFragmentActivity() {
     private val channelName = "safe_writing/native"
@@ -35,6 +37,27 @@ class MainActivity : FlutterFragmentActivity() {
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, channelName)
             .setMethodCallHandler { call, result ->
                 when (call.method) {
+                    "pbkdf2Sha256" -> {
+                        val pw = call.argument<String>("password") ?: ""
+                        val salt = call.argument<String>("salt") ?: ""
+                        val iters = call.argument<Int>("iterations") ?: 20000
+                        val keyLen = call.argument<Int>("key_len") ?: 32
+                        Thread {
+                            try {
+                                val spec = PBEKeySpec(pw.toCharArray(), salt.toByteArray(Charsets.UTF_8), iters, keyLen * 8)
+                                val skf = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
+                                val bytes = skf.generateSecret(spec).encoded
+                                spec.clearPassword()
+                                Handler(Looper.getMainLooper()).post {
+                                    result.success(mapOf("success" to true, "key_hex" to bytesToHex(bytes)))
+                                }
+                            } catch (e: Exception) {
+                                Handler(Looper.getMainLooper()).post {
+                                    result.success(mapOf("success" to false, "error" to "kdf_failed", "detail" to (e.message ?: "")))
+                                }
+                            }
+                        }.start()
+                    }
                     "bioWrapSecretKey" ->
                         bioWrapSecretKey(call.argument<String>("bytes_hex") ?: "", result)
                     "bioUnwrapSecretKey" ->
@@ -208,20 +231,24 @@ class MainActivity : FlutterFragmentActivity() {
     private fun bytesToHex(b: ByteArray): String = b.joinToString("") { "%02x".format(it.toInt() and 0xff) }
 
     private fun acquireLocks() {
-        val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-        if (multicastLock == null) {
-            multicastLock = wm.createMulticastLock("safe_writing_sync_mc").apply {
-                setReferenceCounted(false)
+        try {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+            if (multicastLock == null) {
+                multicastLock = wm.createMulticastLock("safe_writing_sync_mc").apply {
+                    setReferenceCounted(false)
+                }
             }
-        }
-        if (multicastLock?.isHeld != true) multicastLock?.acquire()
-        if (wifiLock == null) {
-            @Suppress("DEPRECATION")
-            wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL, "safe_writing_sync_wifi").apply {
-                setReferenceCounted(false)
+            if (multicastLock?.isHeld != true) multicastLock?.acquire()
+            if (wifiLock == null) {
+                @Suppress("DEPRECATION")
+                wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL, "safe_writing_sync_wifi").apply {
+                    setReferenceCounted(false)
+                }
             }
+            if (wifiLock?.isHeld != true) wifiLock?.acquire()
+        } catch (e: Exception) {
+            android.util.Log.w("SW_WIFI", "acquire locks skipped: ${e.message}")
         }
-        if (wifiLock?.isHeld != true) wifiLock?.acquire()
     }
 
     private fun releaseLocks() {

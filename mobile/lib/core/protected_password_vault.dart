@@ -116,6 +116,7 @@ class PendingPasswordUnlock {
   Uint8List? _sTee;
   final Uint8List _pwCipher;
   final String _saltHex;
+  final KdfAsyncFn _kdf;
   int _attempts = 0;
   static const int maxAttempts = 5;
 
@@ -123,7 +124,11 @@ class PendingPasswordUnlock {
     required Uint8List sTee,
     required Uint8List pwCipher,
     required String saltHex,
-  }) : _sTee = sTee, _pwCipher = pwCipher, _saltHex = saltHex;
+    required KdfAsyncFn kdf,
+  })  : _sTee = sTee,
+        _pwCipher = pwCipher,
+        _saltHex = saltHex,
+        _kdf = kdf;
 
   bool get isDisposed => _sTee == null;
 
@@ -134,7 +139,7 @@ class PendingPasswordUnlock {
   Future<PinTryResult> tryPin(String pin) async {
     final keyBytes = _sTee;
     if (keyBytes == null) return PinTryResult.exhausted();
-    final pinKey = deriveKeyForSalt(pin, _saltHex, 50000, 32);
+    final pinKey = await _kdf(pin, _saltHex, 50000, 32);
     final combined = _combinedKey(keyBytes, pinKey);
     try {
       final plain = _aesGcm(false, combined, _pwCipher);
@@ -228,14 +233,19 @@ Uint8List hexToBytes(String s) {
 class ProtectedPasswordVault {
   final CredentialStore credentials;
   final TeeKeyBridge bridge;
+  final KdfAsyncFn _kdf;
 
-  ProtectedPasswordVault({required this.credentials, required this.bridge});
+  ProtectedPasswordVault({
+    required this.credentials,
+    required this.bridge,
+    KdfAsyncFn? kdf,
+  }) : _kdf = kdf ?? deriveKeyForSaltAsync;
 
   Future<void> savePassword(String bareName, String password, String appPin) async {
     final sTee = randomBytes(32);
     final saltBytes = randomBytes(16);
     final saltHex = bytesToHex(saltBytes);
-    var pinKey = deriveKeyForSalt(appPin, saltHex, 50000, 32);
+    final pinKey = await _kdf(appPin, saltHex, 50000, 32);
     Uint8List? combined;
     try {
       final blob = await bridge.wrapKey(sTee);
@@ -270,6 +280,7 @@ class ProtectedPasswordVault {
       sTee: sTee,
       pwCipher: Uint8List.fromList(base64Decode(env['pc'] as String)),
       saltHex: env['salt'] as String,
+      kdf: _kdf,
     );
   }
 

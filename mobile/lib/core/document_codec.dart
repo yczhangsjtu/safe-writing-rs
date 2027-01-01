@@ -5,6 +5,14 @@ import 'safe_crypto.dart';
 
 enum DocMode { article, chat }
 
+/// Matches desktop SafeWritingView.timestamp_title(): local "yyyy-MM-dd HH:mm:ss".
+String timestampPassageTitle([DateTime? now]) {
+  final d = now ?? DateTime.now();
+  String two(int v) => v.toString().padLeft(2, '0');
+  return '${d.year.toString().padLeft(4, '0')}-${two(d.month)}-${two(d.day)} '
+      '${two(d.hour)}:${two(d.minute)}:${two(d.second)}';
+}
+
 class PassageData {
   final int id;
   String title;

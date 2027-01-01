@@ -10,8 +10,10 @@ class AppPinStore {
 
   final SecureStorageBackend _backend;
   final int failureDelayMs;
+  final KdfAsyncFn _kdf;
 
-  AppPinStore(this._backend, {this.failureDelayMs = 250});
+  AppPinStore(this._backend, {this.failureDelayMs = 250, KdfAsyncFn? kdf})
+      : _kdf = kdf ?? deriveKeyForSaltAsync;
 
   static bool isValidPinFormat(String pin) =>
       RegExp(r'^\d{4,12}$').hasMatch(pin);
@@ -26,7 +28,7 @@ class AppPinStore {
       throw ArgumentError('应用 PIN 需为 4–12 位纯数字');
     }
     final salt = _randomHex(16);
-    final hash = _hashHex(pin, salt, _iterations);
+    final hash = await _hashHex(pin, salt, _iterations);
     final record = 'pbkdf2_sha256\$$_iterations\$$salt\$$hash';
     await _backend.write(_verifierKey, record);
     final readBack = await _backend.read(_verifierKey);
@@ -52,7 +54,7 @@ class AppPinStore {
     final expected = parts[3];
     if (iterations <= 0 || salt.isEmpty || expected.isEmpty) return false;
 
-    final actual = _hashHex(pin, salt, iterations);
+    final actual = await _hashHex(pin, salt, iterations);
     final ok = _constantTimeEquals(actual.codeUnits, expected.codeUnits);
     if (!ok && failureDelayMs > 0) {
       await Future<void>.delayed(Duration(milliseconds: failureDelayMs));
@@ -60,8 +62,8 @@ class AppPinStore {
     return ok;
   }
 
-  static String _hashHex(String pin, String salt, int iterations) {
-    final bytes = deriveKeyForSalt(pin, salt, iterations, 16);
+  Future<String> _hashHex(String pin, String salt, int iterations) async {
+    final bytes = await _kdf(pin, salt, iterations, 16);
     return bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
   }
 

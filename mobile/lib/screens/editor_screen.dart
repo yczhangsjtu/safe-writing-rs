@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart'; // ignore: deprecated_member_use
 
+import '../core/document_codec.dart';
 import '../core/settings_store.dart';
 import '../session/vault_session.dart';
 import '../ui/markdown_common.dart';
@@ -37,7 +38,7 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
     if (!mounted || session.isLocked) return;
     final len = session.doc.passages.length;
     if (len == 0) {
-      final newIdx = session.addPassage('第一章');
+      final newIdx = session.addPassage(timestampPassageTitle());
       _passageIndex = newIdx;
     } else {
       _passageIndex = (pos?.passageIndex ?? 0).clamp(0, len - 1);
@@ -115,7 +116,7 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
 
   Future<void> _addChapter() async {
     _saveCursorNow();
-    final idx = session.addPassage('第 ${session.doc.passages.length + 1} 章');
+    final idx = session.addPassage(timestampPassageTitle());
     await session.saveNow();
     _passageIndex = idx;
     _controller.removeListener(_onControllerChange);
@@ -126,6 +127,25 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
       EditPosition(passageIndex: idx, selectionStart: 0, selectionEnd: 0),
     );
     if (mounted) setState(() {});
+  }
+
+  Future<void> _onReorderChapters(int oldIndex, int newIndex) async {
+    if (session.isLocked || session.isReadOnly) return;
+    if (oldIndex < 0 || oldIndex >= session.doc.passages.length) return;
+    final currentPassage = session.doc.passages[_passageIndex];
+    final sel = _controller.selection;
+    session.reorderPassages(oldIndex, newIndex);
+    final newCurIdx = session.doc.passages.indexOf(currentPassage);
+    if (newCurIdx >= 0) _passageIndex = newCurIdx;
+    final maxLen = _controller.text.length;
+    final s = (sel.isValid ? sel.start : maxLen).clamp(0, maxLen);
+    final e = (sel.isValid ? sel.end : maxLen).clamp(0, maxLen);
+    widget.settings.saveEditPosition(
+      session.bareName,
+      EditPosition(passageIndex: _passageIndex, selectionStart: s, selectionEnd: e),
+    );
+    setState(() {});
+    await session.saveNow();
   }
 
   Future<void> _renameChapterAt(int targetIndex) async {
@@ -198,14 +218,22 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
               ),
               const Divider(height: 1),
               Expanded(
-                child: ListView.builder(
+                child: ReorderableListView.builder(
                   itemCount: passages.length,
+                  buildDefaultDragHandles: false,
+                  padding: EdgeInsets.zero,
+                  onReorderItem: _onReorderChapters,
                   itemBuilder: (context, i) {
                     final selected = i == _passageIndex;
                     return ListTile(
                       key: ValueKey('chapter-drawer-item-$i'),
                       dense: true,
                       selected: selected,
+                      leading: ReorderableDragStartListener(
+                        key: ValueKey('chapter-drag-handle-$i'),
+                        index: i,
+                        child: Icon(Icons.drag_handle, size: 20, color: Colors.grey.shade600),
+                      ),
                       title: Text(
                         passages[i].title,
                         maxLines: 1,
