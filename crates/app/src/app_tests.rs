@@ -829,10 +829,45 @@ fn chat_ui_send_markdown_edit_delete_and_scroll_to_latest_on_open(cx: &mut TestA
     let second_id = msgs[1].id;
     let second_ts = msgs[1].timestamp;
 
-    // Edit second message via real Edit button and Save button clicks.
-    let edit_b = db_dyn(vcx, format!("chat-edit-btn-{second_id}")).unwrap();
-    vcx.simulate_click(edit_b.center(), Modifiers::default());
-    draw(vcx);
+    assert!(db_dyn(vcx, format!("chat-edit-btn-{second_id}")).is_none());
+    assert!(db_dyn(vcx, format!("chat-delete-btn-{second_id}")).is_none());
+
+    let right_click_card = |vcx: &mut VisualTestContext, id: usize| -> gpui::Point<gpui::Pixels> {
+        let cb = db_dyn(vcx, format!("chat-card-{id}")).expect("chat card bounds");
+        let pos = cb.center();
+        vcx.simulate_mouse_move(pos, None, Modifiers::default());
+        draw(vcx);
+        vcx.simulate_mouse_down(pos, gpui::MouseButton::Right, Modifiers::default());
+        vcx.simulate_mouse_up(pos, gpui::MouseButton::Right, Modifiers::default());
+        draw(vcx);
+        pos
+    };
+    let click_at = |vcx: &mut VisualTestContext, pos: gpui::Point<gpui::Pixels>| {
+        vcx.simulate_mouse_move(pos, None, Modifiers::default());
+        draw(vcx);
+        vcx.simulate_click(pos, Modifiers::default());
+        draw(vcx);
+    };
+
+    // Right-click opens context menu near cursor; left-click outside dismisses without editing.
+    let rc_pos = right_click_card(vcx, second_id);
+    let menu_b = vcx
+        .debug_bounds("chat-context-menu")
+        .expect("context menu shown on right click");
+    assert!(
+        (menu_b.origin.x.as_f32() - rc_pos.x.as_f32()).abs() < 20.0
+            && (menu_b.origin.y.as_f32() - rc_pos.y.as_f32()).abs() < 20.0,
+        "menu opens near right-click point"
+    );
+    click_at(vcx, gpui::point(gpui::px(8.), gpui::px(120.)));
+    assert!(vcx.debug_bounds("chat-context-menu").is_none());
+    assert!(vcx.debug_bounds("chat-edit-box").is_none());
+
+    // Edit via right-click menu and Save button clicks.
+    right_click_card(vcx, second_id);
+    let edit_item = vcx.debug_bounds("chat-context-edit").unwrap();
+    click_at(vcx, edit_item.center());
+    assert!(vcx.debug_bounds("chat-context-menu").is_none());
     assert!(vcx.debug_bounds("chat-edit-box").is_some());
     let eb = vcx.debug_bounds("chat-edit-box").unwrap();
     vcx.simulate_click(eb.center(), Modifiers::default());
@@ -853,20 +888,23 @@ fn chat_ui_send_markdown_edit_delete_and_scroll_to_latest_on_open(cx: &mut TestA
     assert_eq!(after_edit[1].id, second_id);
     assert!(vcx.update(|_, cx| view.read(cx).editing_chat_message_id.is_none()));
 
-    // Delete second message: Cancel first, then confirm.
-    let del_b = db_dyn(vcx, format!("chat-delete-btn-{second_id}")).unwrap();
-    vcx.simulate_click(del_b.center(), Modifiers::default());
-    draw(vcx);
+    // Delete via right-click menu: Cancel first, then confirm.
+    right_click_card(vcx, second_id);
+    let del_item = vcx.debug_bounds("chat-context-delete").unwrap();
+    click_at(vcx, del_item.center());
     assert!(vcx.debug_bounds("chat-confirm-delete").is_some());
+    assert!(vcx.debug_bounds("chat-context-menu").is_none());
     vcx.update(|_, cx| {
         view.update(cx, |this, cx| this.cancel_delete_chat_message(cx));
     });
     vcx.run_until_parked();
+    draw(vcx);
     assert!(vcx.debug_bounds("chat-confirm-delete").is_none());
     assert_eq!(vcx.update(|_, cx| view.read(cx).chat_messages(cx).len()), 2);
 
-    vcx.simulate_click(del_b.center(), Modifiers::default());
-    draw(vcx);
+    right_click_card(vcx, second_id);
+    let del_item2 = vcx.debug_bounds("chat-context-delete").unwrap();
+    click_at(vcx, del_item2.center());
     let confirm_del_b = vcx.debug_bounds("chat-confirm-delete").unwrap();
     vcx.simulate_click(confirm_del_b.center(), Modifiers::default());
     vcx.run_until_parked();

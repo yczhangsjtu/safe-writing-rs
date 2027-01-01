@@ -235,6 +235,8 @@ pub struct SafeWritingView {
     pub chat_scroll: ScrollHandle,
     pub editing_chat_message_id: Option<usize>,
     pub confirm_delete_chat_id: Option<usize>,
+    chat_menu_open: Option<usize>,
+    chat_menu_pos: gpui::Point<gpui::Pixels>,
     pending_chat_input_clear: bool,
     pending_chat_edit_set: Option<String>,
     pending_chat_scroll_bottom: bool,
@@ -393,6 +395,8 @@ impl SafeWritingView {
             chat_scroll: chat_scroll.clone(),
             editing_chat_message_id: None,
             confirm_delete_chat_id: None,
+            chat_menu_open: None,
+            chat_menu_pos: point(px(0.), px(0.)),
             pending_chat_input_clear: true,
             pending_chat_edit_set: None,
             pending_chat_scroll_bottom: is_initial_chat,
@@ -784,6 +788,7 @@ impl SafeWritingView {
         self.gallery_sub = None;
         self.editing_chat_message_id = None;
         self.confirm_delete_chat_id = None;
+        self.chat_menu_open = None;
         self.pending_chat_input_clear = true;
         self.status = SharedString::default();
         self.status_is_error = false;
@@ -979,6 +984,7 @@ impl SafeWritingView {
         self.passage_menu_open = None;
         self.editing_chat_message_id = None;
         self.confirm_delete_chat_id = None;
+        self.chat_menu_open = None;
         self.pending_chat_input_clear = true;
         self.pending_chat_edit_set = None;
         self.status = SharedString::default();
@@ -1246,6 +1252,7 @@ impl SafeWritingView {
     }
 
     pub fn start_edit_chat_message(&mut self, id: usize, cx: &mut Context<Self>) {
+        self.chat_menu_open = None;
         if let Some(msg) = self.chat_messages(cx).into_iter().find(|m| m.id == id) {
             self.editing_chat_message_id = Some(id);
             self.confirm_delete_chat_id = None;
@@ -1277,6 +1284,7 @@ impl SafeWritingView {
     }
 
     pub fn request_delete_chat_message(&mut self, id: usize, cx: &mut Context<Self>) {
+        self.chat_menu_open = None;
         self.confirm_delete_chat_id = Some(id);
         self.editing_chat_message_id = None;
         cx.notify();
@@ -1829,6 +1837,7 @@ impl SafeWritingView {
         self.current_passage_id = None;
         self.gallery_visible = false;
         self.editing_chat_message_id = None;
+        self.chat_menu_open = None;
         self.pending_chat_input_clear = true;
     }
 
@@ -2297,12 +2306,117 @@ impl Render for SafeWritingView {
         } else {
             root
         };
+        let root = if self.chat_menu_open.is_some() {
+            root.child(self.render_chat_context_menu(&weak, &pal, window))
+        } else {
+            root
+        };
 
         window_border().child(root)
     }
 }
 
 impl SafeWritingView {
+    fn render_chat_context_menu(
+        &self,
+        weak: &WeakEntity<SafeWritingView>,
+        pal: &theme::Palette,
+        window: &Window,
+    ) -> gpui::AnyElement {
+        let Some(mid) = self.chat_menu_open else {
+            return div().into_any_element();
+        };
+        let vw = window.viewport_size().width.as_f32();
+        let vh = window.viewport_size().height.as_f32();
+        let x = self
+            .chat_menu_pos
+            .x
+            .as_f32()
+            .min((vw - 150.0).max(4.0))
+            .max(4.0);
+        let y = self
+            .chat_menu_pos
+            .y
+            .as_f32()
+            .min((vh - 108.0).max(4.0))
+            .max(4.0);
+
+        let w_out = weak.clone();
+        let w_edit = weak.clone();
+        let w_del = weak.clone();
+
+        div()
+            .id("chat-context-menu")
+            .debug_selector(|| "chat-context-menu".to_string())
+            .absolute()
+            .left(px(x))
+            .top(px(y))
+            .w(px(140.))
+            .rounded(px(6.))
+            .bg(pal.bg_modal)
+            .border_1()
+            .border_color(pal.border_faint)
+            .p_1()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .shadow_lg()
+            .occlude()
+            .on_mouse_down_out(move |_ev, _window, cx| {
+                if let Some(view) = w_out.upgrade() {
+                    view.update(cx, |this, cx| {
+                        if this.chat_menu_open.is_some() {
+                            this.chat_menu_open = None;
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .child(
+                div()
+                    .id("chat-context-edit")
+                    .debug_selector(|| "chat-context-edit".to_string())
+                    .px_2()
+                    .py_1p5()
+                    .rounded(px(4.))
+                    .text_size(px(13.))
+                    .text_color(pal.text_primary)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(pal.hover_bg))
+                    .child("Edit")
+                    .on_click(move |_ev, _window, cx| {
+                        cx.stop_propagation();
+                        if let Some(view) = w_edit.upgrade() {
+                            view.update(cx, |this, cx| {
+                                this.start_edit_chat_message(mid, cx);
+                            });
+                        }
+                    }),
+            )
+            .child(
+                div()
+                    .id("chat-context-delete")
+                    .debug_selector(|| "chat-context-delete".to_string())
+                    .px_2()
+                    .py_1p5()
+                    .rounded(px(4.))
+                    .text_size(px(13.))
+                    .text_color(pal.danger)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(pal.hover_bg))
+                    .child("Delete")
+                    .on_click(move |_ev, _window, cx| {
+                        cx.stop_propagation();
+                        if let Some(view) = w_del.upgrade() {
+                            view.update(cx, |this, cx| {
+                                this.request_delete_chat_message(mid, cx);
+                            });
+                        }
+                    }),
+            )
+            .into_any_element()
+    }
+
     fn render_sidebar_card(
         &mut self,
         weak: &WeakEntity<SafeWritingView>,
@@ -3669,6 +3783,7 @@ impl SafeWritingView {
             let mid = msg.id;
             let ts_label = Self::format_chat_timestamp(msg.timestamp);
             let mut card = div()
+                .id(format!("chat-card-{mid}"))
                 .w_full()
                 .rounded(px(8.))
                 .px_4()
@@ -3678,67 +3793,29 @@ impl SafeWritingView {
                 .flex_col()
                 .gap_2();
 
-            let mut header = h_flex().w_full().items_center().justify_between().child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(pal.text_muted)
-                    .child(ts_label),
-            );
-
-            if editing_id != Some(mid) {
-                header = header.child(
-                    h_flex()
-                        .gap_1()
-                        .child(
-                            div()
-                                .id(format!("chat-edit-btn-{mid}"))
-                                .debug_selector(move || format!("chat-edit-btn-{mid}"))
-                                .px_2()
-                                .py_0p5()
-                                .rounded(px(4.))
-                                .text_size(px(12.))
-                                .text_color(pal.text_muted)
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(pal.hover_bg).text_color(pal.text_primary))
-                                .child("Edit")
-                                .on_click({
-                                    let w = weak.clone();
-                                    move |_ev, _window, cx| {
-                                        if let Some(view) = w.upgrade() {
-                                            view.update(cx, |this, cx| {
-                                                this.start_edit_chat_message(mid, cx)
-                                            });
-                                        }
-                                    }
-                                }),
-                        )
-                        .child(
-                            div()
-                                .id(format!("chat-delete-btn-{mid}"))
-                                .debug_selector(move || format!("chat-delete-btn-{mid}"))
-                                .px_2()
-                                .py_0p5()
-                                .rounded(px(4.))
-                                .text_size(px(12.))
-                                .text_color(pal.danger)
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(pal.hover_bg))
-                                .child("Delete")
-                                .on_click({
-                                    let w = weak.clone();
-                                    move |_ev, _window, cx| {
-                                        if let Some(view) = w.upgrade() {
-                                            view.update(cx, |this, cx| {
-                                                this.request_delete_chat_message(mid, cx)
-                                            });
-                                        }
-                                    }
-                                }),
-                        ),
-                );
-            }
-
-            card = card.child(header);
+            card = card
+                .debug_selector(move || format!("chat-card-{mid}"))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(pal.text_muted)
+                        .child(ts_label),
+                )
+                .on_mouse_down(gpui::MouseButton::Right, {
+                    let w_ctx = weak.clone();
+                    move |ev: &gpui::MouseDownEvent, _window, cx| {
+                        cx.stop_propagation();
+                        let pos = ev.position;
+                        if let Some(view) = w_ctx.upgrade() {
+                            view.update(cx, |this, cx| {
+                                this.chat_menu_open = Some(mid);
+                                this.chat_menu_pos = pos;
+                                this.passage_menu_open = None;
+                                cx.notify();
+                            });
+                        }
+                    }
+                });
 
             if editing_id == Some(mid) {
                 card = card
