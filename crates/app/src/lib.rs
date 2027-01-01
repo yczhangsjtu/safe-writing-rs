@@ -2063,6 +2063,11 @@ impl Render for SafeWritingView {
         let cache_for_images = self.image_cache.clone();
         let fallback = self.fallback_image.clone();
 
+        let is_fullscreen = window.is_fullscreen();
+        let hide_title_bar = cfg!(target_os = "macos") && (window.is_maximized() || is_fullscreen);
+        let traffic_light_inset =
+            cfg!(target_os = "macos") && !is_fullscreen && window.is_maximized();
+
         let title_bar = TitleBar::new()
             .on_close_window({
                 let weak_close = weak.clone();
@@ -2115,7 +2120,14 @@ impl Render for SafeWritingView {
                 .size(px(config.sidebar_width.clamp(150.0, 360.0)))
                 .size_range(px(150.0)..px(360.0))
                 .fixed()
-                .child(self.render_sidebar_card(&weak, &pal, &current_file, dirty, cx)),
+                .child(self.render_sidebar_card(
+                    &weak,
+                    &pal,
+                    &current_file,
+                    dirty,
+                    traffic_light_inset,
+                    cx,
+                )),
         );
 
         // Panel 1: PassageList
@@ -2183,9 +2195,13 @@ impl Render for SafeWritingView {
                         view.update(cx, |this, cx| this.lock_shortcut(window, cx));
                     }
                 }
-            })
-            .child(title_bar)
-            .child(div().w_full().flex_1().min_h_0().p(px(6.)).child(main_row));
+            });
+        let root = if hide_title_bar {
+            root
+        } else {
+            root.child(title_bar)
+        }
+        .child(div().w_full().flex_1().min_h_0().p(px(6.)).child(main_row));
 
         let root = if self.status.is_empty() {
             root
@@ -2274,6 +2290,7 @@ impl SafeWritingView {
         pal: &theme::Palette,
         current_file: &str,
         _dirty: bool,
+        traffic_light_inset: bool,
         _cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let mut file_list = div()
@@ -2395,6 +2412,7 @@ impl SafeWritingView {
                     .gap(px(4.))
                     .p_2()
                     .pb_1()
+                    .when(traffic_light_inset, |this| this.pl(px(72.)))
                     .child(Self::icon_button(
                         "sidebar-new-file",
                         "plus",
@@ -4057,6 +4075,7 @@ pub fn run(opts: LaunchOptions) -> bool {
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx| {
+            cx.set_quit_mode(gpui::QuitMode::LastWindowClosed);
             gpui_kit::init(cx);
             if let Err(e) = register_app_fonts(cx) {
                 eprintln!("font registration warning: {e}");
