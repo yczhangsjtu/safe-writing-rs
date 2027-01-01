@@ -1,2 +1,9 @@
 /target
 /*/target
+
+# Android release artifacts & local signing secrets
+*.apk
+*.aab
+*.jks
+*.keystore
+key.properties

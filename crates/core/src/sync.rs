@@ -39,6 +39,7 @@ pub struct SyncSettings {
     pub name: String,
     pub device_id: String,
     pub state_path: PathBuf,
+    pub confirm_receive: bool,
 }
 
 impl Default for SyncSettings {
@@ -49,6 +50,7 @@ impl Default for SyncSettings {
             name: default_host_name(),
             device_id: random_device_id(),
             state_path: PathBuf::from("sync_last_sent.json"),
+            confirm_receive: false,
         }
     }
 }
@@ -70,6 +72,8 @@ pub struct SyncSettingsFile {
     pub port: u16,
     pub name: String,
     pub device_id: String,
+    #[serde(default)]
+    pub confirm_receive: bool,
 }
 
 pub fn load_sync_settings_file(
@@ -84,6 +88,7 @@ pub fn load_sync_settings_file(
     let file_existed = settings_file_path.exists();
     let mut port = DEFAULT_SYNC_PORT;
     let mut name = String::new();
+    let mut confirm_receive = false;
     let mut device_id = random_device_id();
     if let Ok(text) = fs::read_to_string(&settings_file_path)
         && let Ok(parsed) = serde_json::from_str::<SyncSettingsFile>(&text)
@@ -97,6 +102,7 @@ pub fn load_sync_settings_file(
         if !parsed.device_id.trim().is_empty() {
             device_id = parsed.device_id;
         }
+        confirm_receive = parsed.confirm_receive;
     }
     let need_new_name = name.trim().is_empty() || name == "电脑";
     if need_new_name {
@@ -108,6 +114,7 @@ pub fn load_sync_settings_file(
         name,
         device_id,
         state_path: default_state_path,
+        confirm_receive,
     };
     if !file_existed || need_new_name {
         let _ = save_sync_settings_file(&settings_file_path, &settings);
@@ -120,6 +127,7 @@ pub fn save_sync_settings_file(path: &Path, settings: &SyncSettings) -> Result<(
         port: settings.port,
         name: settings.name.clone(),
         device_id: settings.device_id.clone(),
+        confirm_receive: settings.confirm_receive,
     };
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -156,9 +164,23 @@ pub struct IncomingFile {
 }
 
 #[derive(Debug)]
+pub struct ReceiveRequestEvent {
+    pub id: u64,
+    pub bare_name: String,
+    pub size: u64,
+    pub file_hash: String,
+    pub last_sent_hash: Option<String>,
+    pub peer_name: String,
+    pub from_ip: String,
+    pub reply_tx: mpsc::Sender<bool>,
+}
+
+#[derive(Debug)]
 pub enum SyncEvent {
     PeersChanged(Vec<PeerInfo>),
     Incoming(IncomingFile),
+    ReceiveRequest(ReceiveRequestEvent),
+    ReceiveRequestClosed(u64),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -252,6 +274,7 @@ pub struct SyncEngine {
     last_sent: Arc<Mutex<HashMap<String, String>>>,
     peers: Arc<Mutex<HashMap<String, PeerState>>>,
     shutdown: Arc<AtomicBool>,
+    confirm_receive: Arc<AtomicBool>,
     event_rx: mpsc::Receiver<SyncEvent>,
     handles: Vec<JoinHandle<()>>,
 }
@@ -263,6 +286,8 @@ impl SyncEngine {
         let peers = Arc::new(Mutex::new(HashMap::<String, PeerState>::new()));
         let (event_tx, event_rx) = mpsc::channel();
         let shutdown = Arc::new(AtomicBool::new(false));
+        let confirm_receive = Arc::new(AtomicBool::new(settings.confirm_receive));
+        let req_counter = Arc::new(std::sync::atomic::AtomicU64::new(1));
         let mut handles = Vec::new();
 
         // 1. TCP server on requested port (0 = auto-assign; actual port used in beacons).
@@ -273,6 +298,8 @@ impl SyncEngine {
         let accept_shutdown = shutdown.clone();
         let tx_for_tcp = event_tx.clone();
         let peers_for_tcp = peers.clone();
+        let confirm_for_tcp = confirm_receive.clone();
+        let counter_for_tcp = req_counter.clone();
         handles.push(thread::spawn(move || {
             while !accept_shutdown.load(Ordering::SeqCst) {
                 match listener.accept() {
@@ -280,7 +307,9 @@ impl SyncEngine {
                         let tx = tx_for_tcp.clone();
                         let p = peers_for_tcp.clone();
                         let ip = addr.ip().to_string();
-                        thread::spawn(move || handle_tcp_stream(stream, ip, &p, tx));
+                        let c = confirm_for_tcp.clone();
+                        let ctr = counter_for_tcp.clone();
+                        thread::spawn(move || handle_tcp_stream(stream, ip, &p, tx, c, ctr));
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(40));
@@ -367,9 +396,18 @@ impl SyncEngine {
             last_sent,
             peers,
             shutdown,
+            confirm_receive,
             event_rx,
             handles,
         })
+    }
+
+    pub fn set_confirm_receive(&self, enabled: bool) {
+        self.confirm_receive.store(enabled, Ordering::SeqCst);
+    }
+
+    pub fn confirm_receive(&self) -> bool {
+        self.confirm_receive.load(Ordering::SeqCst)
     }
 
     pub fn sender(&self) -> SyncSender {
@@ -649,6 +687,8 @@ fn handle_tcp_stream(
     from_ip: String,
     peers: &Arc<Mutex<HashMap<String, PeerState>>>,
     tx: mpsc::Sender<SyncEvent>,
+    confirm_receive: Arc<AtomicBool>,
+    req_counter: Arc<std::sync::atomic::AtomicU64>,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(20)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
@@ -676,19 +716,11 @@ fn handle_tcp_stream(
     if size > MAX_FILE_BYTES {
         return;
     }
-    let mut file_bytes = vec![0u8; size as usize];
-    if stream.read_exact(&mut file_bytes).is_err() {
-        return;
-    }
-    let file_hash = sha256_hex(&file_bytes);
     let claimed = header
         .get("file_hash")
         .and_then(|x| x.as_str())
         .unwrap_or("")
         .to_lowercase();
-    if file_hash.to_lowercase() != claimed {
-        return;
-    }
     let Some(raw_name) = header.get("filename").and_then(|x| x.as_str()) else {
         return;
     };
@@ -719,6 +751,43 @@ fn handle_tcp_stream(
                 }
             }
         }
+    }
+
+    if confirm_receive.load(Ordering::SeqCst) {
+        let id = req_counter.fetch_add(1, Ordering::Relaxed);
+        let (reply_tx, reply_rx) = mpsc::channel::<bool>();
+        let _ = tx.send(SyncEvent::ReceiveRequest(ReceiveRequestEvent {
+            id,
+            bare_name: bare_name.clone(),
+            size,
+            file_hash: claimed.clone(),
+            last_sent_hash: last_sent_hash.clone(),
+            peer_name: peer_name.clone(),
+            from_ip: from_ip.clone(),
+            reply_tx,
+        }));
+        let approved = reply_rx
+            .recv_timeout(Duration::from_secs(60))
+            .unwrap_or(false);
+        let _ = tx.send(SyncEvent::ReceiveRequestClosed(id));
+        if stream.write_all(&[if approved { 1 } else { 0 }]).is_err() || stream.flush().is_err() {
+            return;
+        }
+        if !approved {
+            return;
+        }
+    } else if stream.write_all(&[1]).is_err() {
+        return;
+    }
+
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let mut file_bytes = vec![0u8; size as usize];
+    if stream.read_exact(&mut file_bytes).is_err() {
+        return;
+    }
+    let file_hash = sha256_hex(&file_bytes);
+    if file_hash.to_lowercase() != claimed {
+        return;
     }
     let _ = tx.send(SyncEvent::Incoming(IncomingFile {
         bare_name,
@@ -762,9 +831,23 @@ fn send_file_with_header(
     stream
         .write_all(&(header.len() as u32).to_be_bytes())
         .and_then(|_| stream.write_all(&header))
-        .and_then(|_| stream.write_all(bytes))
         .and_then(|_| stream.flush())
-        .map_err(|e| format!("发送失败: {e}"))?;
+        .map_err(|e| format!("发送请求头失败: {e}"))?;
+
+    stream
+        .set_read_timeout(Some(Duration::from_secs(75)))
+        .map_err(|e| e.to_string())?;
+    let mut ack = [0u8; 1];
+    if stream.read_exact(&mut ack).is_err() {
+        return Err("等待对方确认接收超时或连接已断开".to_string());
+    }
+    if ack[0] != 1 {
+        return Err("对方拒绝了本次文件接收".to_string());
+    }
+    stream
+        .write_all(bytes)
+        .and_then(|_| stream.flush())
+        .map_err(|e| format!("发送文件内容失败: {e}"))?;
 
     sender.remember_sent(bare_name, &file_hash);
     Ok(())

@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart'; // ignore: deprecated_member_use
@@ -560,4 +561,57 @@ void main() {
     expect(saved.passages[1].title, '全新第二章');
     await tester.runAsync(() => app.lockNow());
   });
+
+
+  testWidgets('receive confirmation setting prompts dialog and only transfers body after confirm', (tester) async {
+    await settingsStore.setSyncPort(0);
+    await tester.runAsync(() => app.ensureSyncStarted());
+    expect(app.confirmReceive, isFalse);
+    await pumpApp(tester);
+
+    await tester.runAsync(() async {
+      await app.setConfirmReceiveFiles(true);
+      expect(app.sync!.confirmReceive, isTrue);
+      expect(await settingsStore.getConfirmReceiveFiles(), isTrue);
+
+      final senderSettings = SettingsStore(InMemoryPrefsStore());
+      final udpProbe = await RawDatagramSocket.bind(InternetAddress.loopbackIPv4, 0);
+      final discPort = udpProbe.port;
+      udpProbe.close();
+      final sender = SyncEngine(
+        tcpPort: 0,
+        discoveryPort: discPort,
+        deviceName: '发送电脑',
+        deviceId: 'desktop-sender-e2e',
+        settings: senderSettings,
+        enableLoopbackBeacon: false,
+        extraBeaconTargets: const [],
+      );
+      await sender.start();
+      try {
+        final port = app.sync!.boundTcpPort;
+        final reqFuture = app.sync!.receiveRequestStream.first;
+        final payload = List<int>.generate(2048, (i) => i % 127);
+        final sendF = sender.sendFile('手机确认收稿', payload, host: '127.0.0.1', port: port);
+        final req = await reqFuture;
+        await Future<void>.delayed(const Duration(milliseconds: 150));
+        expect(fileStore.bytes.containsKey('手机确认收稿'), isFalse);
+
+        await tester.pump();
+        expect(find.byKey(const Key('receive-request-dialog')), findsOneWidget);
+        await tester.tap(find.byKey(const Key('receive-confirm-btn')));
+        await tester.pump();
+        expect(await req.finished, isTrue);
+        expect(await sendF, isNull);
+        for (var i = 0; i < 20 && !fileStore.bytes.containsKey('手机确认收稿'); i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+          await tester.pump();
+        }
+        expect(fileStore.bytes['手机确认收稿'], orderedEquals(payload));
+      } finally {
+        await sender.dispose();
+      }
+    });
+  });
+
 }

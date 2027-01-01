@@ -23,6 +23,7 @@ fn main() {
     let mut name = "rust-peer".to_string();
     let mut id = "rust-proc-1".to_string();
     let mut state = std::env::temp_dir().join("sw-example-sync-state.json");
+    let mut confirm_receive = false;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -46,6 +47,10 @@ fn main() {
                 state = args[i + 1].clone().into();
                 i += 2;
             }
+            "--confirm" => {
+                confirm_receive = true;
+                i += 1;
+            }
             _ => i += 1,
         }
     }
@@ -56,6 +61,7 @@ fn main() {
         name,
         device_id: id,
         state_path: state,
+        confirm_receive,
     };
 
     let engine = match SyncEngine::start(cfg) {
@@ -112,6 +118,11 @@ fn main() {
                     "peer_name": f.peer_name,
                 })
                 .to_string(),
+                SyncEvent::ReceiveRequest(r) => {
+                    let _ = r.reply_tx.send(true);
+                    continue;
+                }
+                SyncEvent::ReceiveRequestClosed(_) => continue,
             };
             let _ = writeln!(out, "{line}");
             let _ = out.flush();

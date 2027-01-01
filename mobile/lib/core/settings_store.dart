@@ -19,10 +19,10 @@ class ReadPosition {
   });
 
   Map<String, dynamic> toJson() => {
-        'passage': passageIndex,
-        'offset': offset,
-        'fraction': fraction,
-      };
+    'passage': passageIndex,
+    'offset': offset,
+    'fraction': fraction,
+  };
 }
 
 class EditPosition {
@@ -37,10 +37,10 @@ class EditPosition {
   });
 
   Map<String, dynamic> toJson() => {
-        'passage': passageIndex,
-        'selStart': selectionStart,
-        'selEnd': selectionEnd,
-      };
+    'passage': passageIndex,
+    'selStart': selectionStart,
+    'selEnd': selectionEnd,
+  };
 }
 
 class SettingsStore {
@@ -61,8 +61,8 @@ class SettingsStore {
     );
   }
 
-  Future<void> saveReadPosition(String bareName, ReadPosition pos) =>
-      _prefs.setString('read_pos_${_safeKey(bareName)}', jsonEncode(pos.toJson()));
+  Future<void> saveReadPosition(String bareName, ReadPosition pos) => _prefs
+      .setString('read_pos_${_safeKey(bareName)}', jsonEncode(pos.toJson()));
 
   Future<EditPosition?> loadEditPosition(String bareName) async {
     final raw = await _prefs.getString('edit_pos_${_safeKey(bareName)}');
@@ -75,8 +75,8 @@ class SettingsStore {
     );
   }
 
-  Future<void> saveEditPosition(String bareName, EditPosition pos) =>
-      _prefs.setString('edit_pos_${_safeKey(bareName)}', jsonEncode(pos.toJson()));
+  Future<void> saveEditPosition(String bareName, EditPosition pos) => _prefs
+      .setString('edit_pos_${_safeKey(bareName)}', jsonEncode(pos.toJson()));
 
   Future<Map<String, String>> loadLastSentHashMap() async {
     final raw = await _prefs.getString('last_sent_hashes');
@@ -94,7 +94,14 @@ class SettingsStore {
     await _prefs.setString('last_sent_hashes', jsonEncode(map));
   }
 
-  Future<int> getSyncPort() async => (await _prefs.getInt('sync_port')) ?? defaultSyncPort;
+  Future<int> getSyncPort() async =>
+      (await _prefs.getInt('sync_port')) ?? defaultSyncPort;
+
+  Future<bool> getConfirmReceiveFiles() async =>
+      ((await _prefs.getInt('confirm_receive_files')) ?? 0) == 1;
+
+  Future<void> setConfirmReceiveFiles(bool v) =>
+      _prefs.setInt('confirm_receive_files', v ? 1 : 0);
 
   Future<void> setSyncPort(int port) => _prefs.setInt('sync_port', port);
 
@@ -104,7 +111,8 @@ class SettingsStore {
 
   Future<String> getOrCreateSyncName() async {
     final existing = (await getSyncName())?.trim() ?? '';
-    final isLegacyLongRandom = RegExp(r'^设备\s+[0-9a-fA-F]{16,}$').hasMatch(existing);
+    final isLegacyLongRandom = RegExp(r'^设备\s+[0-9a-fA-F]{16,}$')
+        .hasMatch(existing);
     if (existing.isNotEmpty && !isLegacyLongRandom) return existing;
     final nick = randomDeviceNickname();
     await setSyncName(nick);

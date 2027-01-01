@@ -15,6 +15,7 @@ import 'core/sync_engine.dart';
 import 'session/vault_session.dart';
 import 'ui/app_pin_dialogs.dart';
 import 'ui/incoming_dialog.dart';
+import 'ui/receive_request_dialog.dart';
 
 typedef AppPinCollectDialogFn = Future<String?> Function(
   Future<bool> Function(String pin) verify, {
@@ -42,12 +43,13 @@ class AppController extends ChangeNotifier {
     KdfAsyncFn? kdf,
     AppPinVerifyDialogFn? pinVerifyDialog,
     AppPinCollectDialogFn? pinCollectDialog,
-  })  : appPinStore = appPinStore ?? AppPinStore(credentials.storageBackend, kdf: kdf),
-        passwordVault = ProtectedPasswordVault(
-          credentials: credentials,
-          bridge: teeBridge ?? NativeTeeKeyBridge(),
-          kdf: kdf,
-        ) {
+  }) : appPinStore =
+           appPinStore ?? AppPinStore(credentials.storageBackend, kdf: kdf),
+       passwordVault = ProtectedPasswordVault(
+         credentials: credentials,
+         bridge: teeBridge ?? NativeTeeKeyBridge(),
+         kdf: kdf,
+       ) {
     unlocker = SavedPasswordUnlocker(
       passwordVault,
       pinVerifyDialog ?? _defaultPinVerifyDialog,
@@ -116,9 +118,7 @@ class AppController extends ChangeNotifier {
     final newPin = await showAppPinNewPinDialog(
       freshCtx,
       title: alreadySet ? '修改应用 PIN' : '设置应用 PIN',
-      subtitle: alreadySet
-          ? '输入新 PIN（4–12 位数字）'
-          : '设置 4–12 位数字 PIN',
+      subtitle: alreadySet ? '输入新 PIN（4–12 位数字）' : '设置 4–12 位数字 PIN',
     );
     if (newPin == null) return false;
     try {
@@ -154,12 +154,18 @@ class AppController extends ChangeNotifier {
     syncRunning = true;
     notifyListeners();
   }
+
   bool syncRunning = false;
   StreamSubscription<IncomingTransfer>? _incomingSub;
   final List<IncomingTransfer> _incomingQueue = [];
   bool _processingIncoming = false;
+  bool confirmReceive = false;
+  StreamSubscription<IncomingReceiveRequest>? _receiveReqSub;
+  final List<IncomingReceiveRequest> _receiveReqQueue = [];
+  bool _processingReceiveReq = false;
 
   Future<void> initialize({bool startSync = true}) async {
+    confirmReceive = await settings.getConfirmReceiveFiles();
     await refreshFiles();
     if (startSync) {
       try {
@@ -250,8 +256,13 @@ class AppController extends ChangeNotifier {
     if (text == null) {
       return UnlockSavedOutcome.fail('文件不存在');
     }
-    final outcome = await unlocker.unlock(bareName: bareName, encryptedFileContent: text);
-    if (outcome.unlocked && outcome.document != null && outcome.password != null) {
+    final outcome = await unlocker.unlock(
+      bareName: bareName,
+      encryptedFileContent: text,
+    );
+    if (outcome.unlocked &&
+        outcome.document != null &&
+        outcome.password != null) {
       _adoptSession(bareName, outcome.password!, outcome.document!);
     }
     return outcome;
@@ -288,7 +299,8 @@ class AppController extends ChangeNotifier {
   }
 
   Future<void> handleLifecycleState(AppLifecycleState state) async {
-    if (state == AppLifecycleState.paused || state == AppLifecycleState.hidden) {
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden) {
       await lockNow();
     }
   }
@@ -307,18 +319,59 @@ class AppController extends ChangeNotifier {
         settings: settings,
         onAcquireLocks: _acquireWifiLocks,
         onReleaseLocks: _releaseWifiLocks,
+        confirmReceive: confirmReceive,
       );
       _sync = engine;
       _incomingSub = engine.incomingStream.listen(_onIncomingTransfer);
+      _receiveReqSub = engine.receiveRequestStream.listen(_onReceiveRequest);
       await engine.start();
     } else {
+      _sync!.confirmReceive = confirmReceive;
       await _sync!.restart(newTcpPort: port, newDeviceName: name);
     }
     syncRunning = _sync!.isRunning;
     notifyListeners();
   }
 
-  Future<void> applySyncSettings({required int port, required String name}) async {
+  Future<void> setConfirmReceiveFiles(bool value) async {
+    confirmReceive = value;
+    _sync?.confirmReceive = value;
+    await settings.setConfirmReceiveFiles(value);
+    notifyListeners();
+  }
+
+  void _onReceiveRequest(IncomingReceiveRequest req) {
+    _receiveReqQueue.add(req);
+    unawaited(_drainReceiveReqQueue());
+  }
+
+  Future<void> _drainReceiveReqQueue() async {
+    if (_processingReceiveReq) return;
+    _processingReceiveReq = true;
+    try {
+      while (_receiveReqQueue.isNotEmpty) {
+        final req = _receiveReqQueue.removeAt(0);
+        if (req.isAnswered) continue;
+        final ctx = navigatorKey.currentState?.overlay?.context;
+        if (ctx == null || !ctx.mounted) {
+          req.answer(false);
+          continue;
+        }
+        await showDialog<void>(
+          context: ctx,
+          barrierDismissible: false,
+          builder: (_) => ReceiveRequestDialog(req: req),
+        );
+      }
+    } finally {
+      _processingReceiveReq = false;
+    }
+  }
+
+  Future<void> applySyncSettings({
+    required int port,
+    required String name,
+  }) async {
     await settings.setSyncPort(port);
     await settings.setSyncName(name.trim());
     if (_sync == null) {
@@ -332,13 +385,15 @@ class AppController extends ChangeNotifier {
 
   static Future<void> _acquireWifiLocks() async {
     try {
-      await const MethodChannel('safe_writing/native').invokeMethod('acquireMulticastLock');
+      await const MethodChannel('safe_writing/native')
+          .invokeMethod('acquireMulticastLock');
     } catch (_) {}
   }
 
   static Future<void> _releaseWifiLocks() async {
     try {
-      await const MethodChannel('safe_writing/native').invokeMethod('releaseMulticastLock');
+      await const MethodChannel('safe_writing/native')
+          .invokeMethod('releaseMulticastLock');
     } catch (_) {}
   }
 
@@ -407,7 +462,8 @@ class AppController extends ChangeNotifier {
         bareName: t.bareName,
         peerName: t.peerName,
         kind: cls.kind,
-        incomingIdenticalToLocal: cls.fileHash.toLowerCase() == (existingHash ?? '').toLowerCase(),
+        incomingIdenticalToLocal:
+            cls.fileHash.toLowerCase() == (existingHash ?? '').toLowerCase(),
         suggestedName: suggested,
         onValidateNewName: (name) async {
           final clean = validateBareFileName(name);
@@ -437,7 +493,10 @@ class AppController extends ChangeNotifier {
     }
   }
 
-  Future<void> _applyIncomingOverwrite(IncomingTransfer t, String targetName) async {
+  Future<void> _applyIncomingOverwrite(
+    IncomingTransfer t,
+    String targetName,
+  ) async {
     // If overwriting the currently open session, flush & lock first so old snapshot cannot overwrite sync bytes.
     if (_session != null && _session!.bareName == targetName) {
       final old = _session!;
@@ -461,6 +520,7 @@ class AppController extends ChangeNotifier {
   @override
   void dispose() {
     _incomingSub?.cancel();
+    _receiveReqSub?.cancel();
     _sync?.dispose();
     _session?.dispose();
     super.dispose();

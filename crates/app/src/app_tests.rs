@@ -1443,6 +1443,7 @@ fn sync_file_menu_to_device_picker_sends_correct_files(cx: &mut TestAppContext) 
                 }
                 let hstr = String::from_utf8(hbuf).unwrap_or_default();
                 let size = json_usize(&hstr, "size");
+                std::io::Write::write_all(&mut stream, &[1]).unwrap();
                 let mut body = vec![0u8; size];
                 if stream.read_exact(&mut body).is_err() {
                     return;
@@ -1587,4 +1588,88 @@ fn sync_file_menu_to_device_picker_sends_correct_files(cx: &mut TestAppContext) 
         name_val.contains('的'),
         "random nickname filled into input: {name_val}"
     );
+}
+
+#[gpui::test]
+fn receive_confirm_toggle_and_request_dialog(cx: &mut TestAppContext) {
+    init_test_app(cx);
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
+    let (core, config_path) = make_core_in_dir(&dir);
+    let (view, vcx) = mount_root(cx, core, config_path.clone());
+    draw(vcx);
+
+    vcx.update(|_, cx| {
+        view.update(cx, |this, cx| {
+            this.sync_overlay_open = true;
+            cx.notify();
+        });
+    });
+    draw(vcx);
+    let tgl = vcx.debug_bounds("sync-confirm-receive-btn").unwrap();
+    vcx.simulate_click(tgl.center(), gpui::Modifiers::default());
+    vcx.run_until_parked();
+    draw(vcx);
+    let enabled = vcx.update(|_, cx| view.read(cx).sync_cfg.confirm_receive);
+    assert!(enabled);
+    let settings_dir = config_path.parent().unwrap().to_path_buf();
+    let (loaded, _) = safe_writing_core::sync::load_sync_settings_file(
+        &settings_dir.join("sync_settings.json"),
+        settings_dir.join("sync_last_sent.json"),
+    );
+    assert!(loaded.confirm_receive, "confirm_receive persisted to disk");
+    assert!(vcx.debug_bounds("sync-confirm-receive-btn").is_some());
+
+    // Enqueue a receive request and approve it via the dialog button.
+    let (tx1, rx1) = std::sync::mpsc::channel::<bool>();
+    vcx.update(|_, cx| {
+        view.update(cx, |this, cx| {
+            this.receive_requests
+                .push_back(safe_writing_core::sync::ReceiveRequestEvent {
+                    id: 101,
+                    bare_name: "外部来稿".to_string(),
+                    size: 4096,
+                    file_hash: "abc".to_string(),
+                    last_sent_hash: None,
+                    peer_name: "晨曦的书桌".to_string(),
+                    from_ip: "192.168.0.50".to_string(),
+                    reply_tx: tx1,
+                });
+            cx.notify();
+        });
+    });
+    draw(vcx);
+    assert!(vcx.debug_bounds("receive-request-backdrop").is_some());
+    let accept_b = vcx.debug_bounds("receive-accept-btn").unwrap();
+    vcx.simulate_click(accept_b.center(), gpui::Modifiers::default());
+    vcx.run_until_parked();
+    draw(vcx);
+    assert_eq!(rx1.try_recv(), Ok(true));
+    assert!(vcx.debug_bounds("receive-accept-btn").is_none());
+
+    // Reject path sends false and closes dialog.
+    let (tx2, rx2) = std::sync::mpsc::channel::<bool>();
+    vcx.update(|_, cx| {
+        view.update(cx, |this, cx| {
+            this.receive_requests
+                .push_back(safe_writing_core::sync::ReceiveRequestEvent {
+                    id: 102,
+                    bare_name: "另一份稿件".to_string(),
+                    size: 128,
+                    file_hash: "def".to_string(),
+                    last_sent_hash: None,
+                    peer_name: "晚风".to_string(),
+                    from_ip: "192.168.0.51".to_string(),
+                    reply_tx: tx2,
+                });
+            cx.notify();
+        });
+    });
+    draw(vcx);
+    let reject_b = vcx.debug_bounds("receive-reject-btn").unwrap();
+    vcx.simulate_click(reject_b.center(), gpui::Modifiers::default());
+    vcx.run_until_parked();
+    draw(vcx);
+    assert_eq!(rx2.try_recv(), Ok(false));
+    assert!(vcx.debug_bounds("receive-request-backdrop").is_none());
 }

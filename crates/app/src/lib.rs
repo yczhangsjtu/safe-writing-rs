@@ -43,8 +43,9 @@ use safe_writing_core::{
     core::{ConfigUpdate, validate_filename},
     state::sha256_hex,
     sync::{
-        DEFAULT_SYNC_PORT, IncomingFile, IncomingKind, PeerInfo, SyncEngine, SyncEvent,
-        SyncSettings, classify_incoming, load_sync_settings_file, save_sync_settings_file,
+        DEFAULT_SYNC_PORT, IncomingFile, IncomingKind, PeerInfo, ReceiveRequestEvent, SyncEngine,
+        SyncEvent, SyncSettings, classify_incoming, load_sync_settings_file,
+        save_sync_settings_file,
     },
 };
 
@@ -231,6 +232,7 @@ pub struct SafeWritingView {
     known_image_count: usize,
     allow_close: bool,
     sync_cfg: SyncSettings,
+    receive_requests: VecDeque<ReceiveRequestEvent>,
     sync_settings_file_path: PathBuf,
     sync_engine: Option<SyncEngine>,
     sync_poll_started: bool,
@@ -372,6 +374,7 @@ impl SafeWritingView {
             known_image_count,
             allow_close: false,
             sync_cfg,
+            receive_requests: VecDeque::new(),
             sync_settings_file_path,
             sync_engine: None,
             sync_poll_started: false,
@@ -1559,6 +1562,19 @@ impl SafeWritingView {
                 SyncEvent::Incoming(incoming) => {
                     self.enqueue_incoming_sync(incoming, cx);
                 }
+                SyncEvent::ReceiveRequest(req) => {
+                    if !self.receive_requests.iter().any(|r| r.id == req.id) {
+                        self.receive_requests.push_back(req);
+                        cx.notify();
+                    }
+                }
+                SyncEvent::ReceiveRequestClosed(id) => {
+                    let before = self.receive_requests.len();
+                    self.receive_requests.retain(|r| r.id != id);
+                    if self.receive_requests.len() != before {
+                        cx.notify();
+                    }
+                }
             }
         }
     }
@@ -2166,6 +2182,11 @@ impl Render for SafeWritingView {
         };
         let root = if self.confirm_overwrite_warning {
             root.child(self.render_sync_overwrite_warning(&weak, &pal, cx))
+        } else {
+            root
+        };
+        let root = if !self.receive_requests.is_empty() {
+            root.child(self.render_receive_request_modal(&weak, &pal))
         } else {
             root
         };
@@ -3898,6 +3919,56 @@ impl SafeWritingView {
                             )),
                     )
                     .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .text_color(pal.text_primary)
+                                    .child("收到文件时需确认"),
+                            )
+                            .child(Self::sync_overlay_btn(
+                                "sync-confirm-receive-btn",
+                                if self.sync_cfg.confirm_receive {
+                                    "已开启"
+                                } else {
+                                    "已关闭"
+                                },
+                                if self.sync_cfg.confirm_receive {
+                                    pal.accent
+                                } else {
+                                    pal.hover_bg
+                                },
+                                if self.sync_cfg.confirm_receive {
+                                    pal.accent_text
+                                } else {
+                                    pal.text_primary
+                                },
+                                pal,
+                                {
+                                    let w = weak.clone();
+                                    move |_ev, _window, cx| {
+                                        if let Some(v) = w.upgrade() {
+                                            v.update(cx, |this, cx| {
+                                                let next = !this.sync_cfg.confirm_receive;
+                                                this.sync_cfg.confirm_receive = next;
+                                                if let Some(engine) = this.sync_engine.as_ref() {
+                                                    engine.set_confirm_receive(next);
+                                                }
+                                                let _ = save_sync_settings_file(
+                                                    &this.sync_settings_file_path,
+                                                    &this.sync_cfg,
+                                                );
+                                                cx.notify();
+                                            });
+                                        }
+                                    }
+                                },
+                            )),
+                    )
+                    .child(
                         div()
                             .w_full()
                             .px_2()
@@ -3927,6 +3998,100 @@ impl SafeWritingView {
                                 } else {
                                     DEFAULT_SYNC_PORT
                                 }
+                            )),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_receive_request_modal(
+        &self,
+        weak: &WeakEntity<SafeWritingView>,
+        pal: &theme::Palette,
+    ) -> gpui::AnyElement {
+        let Some(req) = self.receive_requests.front() else {
+            return div().into_any_element();
+        };
+        let size_kb = format!("{:.1} KB", req.size as f64 / 1024.0);
+        div()
+            .id("receive-request-backdrop")
+            .debug_selector(|| "receive-request-backdrop".to_string())
+            .absolute()
+            .inset_0()
+            .bg(gpui::rgba(0x00000099))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .w(px(480.))
+                    .rounded(px(12.))
+                    .bg(pal.bg_modal)
+                    .border_1()
+                    .border_color(pal.border_faint)
+                    .p_4()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_base()
+                            .text_color(pal.text_primary)
+                            .child("收到文件传输请求"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .text_color(pal.text_primary)
+                            .child(format!(
+                                "设备「{}」请求发送文件《{}》（{}），是否接收？",
+                                req.peer_name, req.bare_name, size_kb
+                            )),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .justify_end()
+                            .gap_2()
+                            .child(Self::sync_overlay_btn(
+                                "receive-reject-btn",
+                                "拒绝",
+                                pal.hover_bg,
+                                pal.text_primary,
+                                pal,
+                                {
+                                    let w = weak.clone();
+                                    move |_ev, _window, cx| {
+                                        if let Some(v) = w.upgrade() {
+                                            v.update(cx, |this, cx| {
+                                                if let Some(r) = this.receive_requests.pop_front() {
+                                                    let _ = r.reply_tx.send(false);
+                                                }
+                                                cx.notify();
+                                            });
+                                        }
+                                    }
+                                },
+                            ))
+                            .child(Self::sync_overlay_btn(
+                                "receive-accept-btn",
+                                "确认接收",
+                                pal.accent,
+                                pal.accent_text,
+                                pal,
+                                {
+                                    let w = weak.clone();
+                                    move |_ev, _window, cx| {
+                                        if let Some(v) = w.upgrade() {
+                                            v.update(cx, |this, cx| {
+                                                if let Some(r) = this.receive_requests.pop_front() {
+                                                    let _ = r.reply_tx.send(true);
+                                                }
+                                                cx.notify();
+                                            });
+                                        }
+                                    }
+                                },
                             )),
                     ),
             )

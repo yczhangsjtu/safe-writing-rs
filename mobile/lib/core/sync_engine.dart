@@ -40,7 +40,8 @@ IncomingClassification classifyIncoming({
       fileHash: fileHash,
     );
   }
-  final cleanUpdate = lastSentHash != null &&
+  final cleanUpdate =
+      lastSentHash != null &&
       lastSentHash.toLowerCase() == existingHash.toLowerCase();
   return IncomingClassification(
     kind: cleanUpdate ? IncomingKind.cleanUpdate : IncomingKind.conflict,
@@ -88,6 +89,32 @@ class IncomingTransfer {
   });
 }
 
+class IncomingReceiveRequest {
+  final int id;
+  final String bareName;
+  final int size;
+  final String peerName;
+  final String fromIp;
+  final String fileHash;
+  final Completer<bool> _completer = Completer<bool>();
+
+  IncomingReceiveRequest({
+    required this.id,
+    required this.bareName,
+    required this.size,
+    required this.peerName,
+    required this.fromIp,
+    required this.fileHash,
+  });
+
+  Future<bool> get finished => _completer.future;
+  bool get isAnswered => _completer.isCompleted;
+
+  void answer(bool approve) {
+    if (!_completer.isCompleted) _completer.complete(approve);
+  }
+}
+
 class SyncEngine {
   static const String beaconAppTag = 'safe-writing-sync';
   static const String fileMagic = 'safe-writing-file-v1';
@@ -109,11 +136,17 @@ class SyncEngine {
       StreamController<List<SyncPeer>>.broadcast();
   final StreamController<IncomingTransfer> _incomingController =
       StreamController<IncomingTransfer>.broadcast();
+  final StreamController<IncomingReceiveRequest> _reqController =
+      StreamController<IncomingReceiveRequest>.broadcast();
+  final Set<IncomingReceiveRequest> _activeReqs = {};
+  final Set<Socket> _clientSockets = {};
+  int _nextReqId = 1;
 
   final Future<void> Function()? onAcquireLocks;
   final Future<void> Function()? onReleaseLocks;
   final List<String> extraBeaconTargets;
   final bool enableLoopbackBeacon;
+  bool confirmReceive;
 
   int _nextIncomingId = 1;
   bool _running = false;
@@ -128,9 +161,12 @@ class SyncEngine {
     }
     _emitPeers();
   }
-  List<SyncPeer> get currentPeers => _peers.values.toList()
-    ..sort((a, b) => a.name.compareTo(b.name));
+
+  List<SyncPeer> get currentPeers =>
+      _peers.values.toList()..sort((a, b) => a.name.compareTo(b.name));
   Stream<IncomingTransfer> get incomingStream => _incomingController.stream;
+  Stream<IncomingReceiveRequest> get receiveRequestStream =>
+      _reqController.stream;
   int get boundTcpPort => _tcpServer?.port ?? tcpPort;
 
   SyncEngine({
@@ -143,6 +179,7 @@ class SyncEngine {
     this.onReleaseLocks,
     this.extraBeaconTargets = const [],
     this.enableLoopbackBeacon = true,
+    this.confirmReceive = false,
   });
 
   bool get isRunning => _running;
@@ -173,22 +210,30 @@ class SyncEngine {
     udp.broadcastEnabled = true;
     udp.listen(_handleUdpEvent);
 
-    _beaconTimer = Timer.periodic(const Duration(seconds: 2), (_) => sendBeacon());
-    _pruneTimer = Timer.periodic(const Duration(seconds: 2), (_) => _prunePeers());
+    _beaconTimer = Timer.periodic(
+      const Duration(seconds: 2),
+      (_) => sendBeacon(),
+    );
+    _pruneTimer = Timer.periodic(
+      const Duration(seconds: 2),
+      (_) => _prunePeers(),
+    );
     sendBeacon();
   }
 
   void sendBeacon() {
     final udp = _udp;
     if (udp == null) return;
-    final payload = utf8.encode(jsonEncode({
-      'app': beaconAppTag,
-      'v': 1,
-      'type': 'beacon',
-      'id': deviceId,
-      'name': deviceName,
-      'port': tcpPort,
-    }));
+    final payload = utf8.encode(
+      jsonEncode({
+        'app': beaconAppTag,
+        'v': 1,
+        'type': 'beacon',
+        'id': deviceId,
+        'name': deviceName,
+        'port': tcpPort,
+      }),
+    );
 
     final targets = <InternetAddress>{
       InternetAddress('255.255.255.255'),
@@ -224,10 +269,14 @@ class SyncEngine {
     return false;
   }
 
-  static Future<List<String>> _localIpv4Addresses({bool includeLoopback = false}) async {
+  static Future<List<String>> _localIpv4Addresses({
+    bool includeLoopback = false,
+  }) async {
     final result = <String>[];
     try {
-      final interfaces = await NetworkInterface.list(type: InternetAddressType.IPv4);
+      final interfaces = await NetworkInterface.list(
+        type: InternetAddressType.IPv4,
+      );
       for (final iface in interfaces) {
         for (final addr in iface.addresses) {
           if (!includeLoopback && addr.isLoopback) continue;
@@ -284,13 +333,16 @@ class SyncEngine {
         final id = msg['id'] as String?;
         final name = msg['name'] as String?;
         final port = (msg['port'] as num?)?.toInt();
-        if (id == null || name == null || port == null || id == deviceId) continue;
+        if (id == null || name == null || port == null || id == deviceId) {
+          continue;
+        }
         final ip = datagram.address.address;
         final existing = _peers[id];
         var chosenIp = ip;
         if (existing != null) {
           final locals = await _localIpv4Addresses();
-          if (_ipPreferenceScore(existing.ip, locals) > _ipPreferenceScore(ip, locals)) {
+          if (_ipPreferenceScore(existing.ip, locals) >
+              _ipPreferenceScore(ip, locals)) {
             chosenIp = existing.ip;
           }
         }
@@ -317,80 +369,184 @@ class SyncEngine {
   }
 
   Future<void> _handleTcpConnection(Socket socket) async {
+    _clientSockets.add(socket);
     final buffer = BytesBuilder();
     var headerParsed = false;
     var headerLen = 0;
     Map<String, dynamic>? header;
     var bodyStart = 4;
+    var ackSent = false;
+    var doneFlag = false;
+    IncomingReceiveRequest? pendingReq;
+    final done = Completer<void>();
 
-    try {
-      await for (final chunk in socket) {
-        buffer.add(chunk);
-        var bytes = buffer.toBytes();
-        if (!headerParsed) {
-          if (bytes.length < 4) continue;
-          headerLen = ByteData.sublistView(Uint8List.fromList(bytes.sublist(0, 4)))
-              .getUint32(0, Endian.big);
-          if (headerLen > maxHeaderSize || headerLen == 0) {
-            socket.destroy();
-            return;
-          }
-          if (bytes.length < 4 + headerLen) continue;
-          final headerBytes = Uint8List.fromList(bytes.sublist(4, 4 + headerLen));
-          header = jsonDecode(utf8.decode(headerBytes)) as Map<String, dynamic>;
-          bodyStart = 4 + headerLen;
-          if (header['magic'] != fileMagic) {
-            socket.destroy();
-            return;
-          }
-          final size = (header['size'] as num?)?.toInt() ?? -1;
-          if (size < 0 || size > maxFileBytes) {
-            socket.destroy();
-            return;
-          }
-          headerParsed = true;
-        }
-        bytes = buffer.toBytes();
-        final size = (header!['size'] as num).toInt();
-        if (bytes.length - bodyStart >= size) {
-          final fileBytes =
-              Uint8List.fromList(bytes.sublist(bodyStart, bodyStart + size));
-          final hash = sha256Hex(fileBytes);
-          final claimedHash = (header['file_hash'] as String?)?.toLowerCase() ?? '';
-          if (hash != claimedHash) {
-            socket.destroy();
-            return;
-          }
-          final bareName = validateBareFileName(header['filename'] as String);
-          final fromIp = socket.remoteAddress.address;
-          final fromId = header['from_id'] as String?;
-          String peerName = fromIp;
-          if (fromId != null && _peers.containsKey(fromId)) {
-            peerName = _peers[fromId]!.name;
-          } else {
-            for (final p in _peers.values) {
-              if (p.ip == fromIp) {
-                peerName = p.name;
-                break;
-              }
-            }
-          }
-          _incomingController.add(IncomingTransfer(
-            id: _nextIncomingId++,
-            bareName: bareName,
-            bytes: fileBytes,
-            fileHash: hash,
-            lastSentHash: header['last_sent_hash'] as String?,
-            peerName: peerName,
-            fromIp: fromIp,
-          ));
-          await socket.close();
-          return;
+    void finish() {
+      if (!done.isCompleted) done.complete();
+    }
+
+    String resolvePeerName(String fromIp, String? fromId) {
+      if (fromId != null && _peers.containsKey(fromId)) {
+        return _peers[fromId]!.name;
+      }
+      for (final p in _peers.values) {
+        if (p.ip == fromIp) {
+          return p.name;
         }
       }
-    } catch (_) {
-      socket.destroy();
+      return fromIp;
     }
+
+    Future<void> process() async {
+      if (doneFlag) return;
+      try {
+        var bytes = buffer.toBytes();
+        if (!headerParsed) {
+          if (bytes.length < 4) return;
+          headerLen = ByteData.sublistView(
+            Uint8List.fromList(bytes.sublist(0, 4)),
+          ).getUint32(0, Endian.big);
+          if (headerLen > maxHeaderSize || headerLen == 0) {
+            doneFlag = true;
+            socket.destroy();
+            finish();
+            return;
+          }
+          if (bytes.length < 4 + headerLen) return;
+          final headerBytes = Uint8List.fromList(
+            bytes.sublist(4, 4 + headerLen),
+          );
+          header = jsonDecode(utf8.decode(headerBytes)) as Map<String, dynamic>;
+          bodyStart = 4 + headerLen;
+          if (header!['magic'] != fileMagic) {
+            doneFlag = true;
+            socket.destroy();
+            finish();
+            return;
+          }
+          final size = (header!['size'] as num?)?.toInt() ?? -1;
+          if (size < 0 || size > maxFileBytes) {
+            doneFlag = true;
+            socket.destroy();
+            finish();
+            return;
+          }
+          validateBareFileName(header!['filename'] as String);
+          headerParsed = true;
+        }
+
+        bytes = buffer.toBytes();
+        final size = (header!['size'] as num).toInt();
+
+        if (!ackSent) {
+          var approved = true;
+          if (confirmReceive) {
+            final req = IncomingReceiveRequest(
+              id: _nextReqId++,
+              bareName: validateBareFileName(header!['filename'] as String),
+              size: size,
+              peerName: resolvePeerName(
+                socket.remoteAddress.address,
+                header!['from_id'] as String?,
+              ),
+              fromIp: socket.remoteAddress.address,
+              fileHash: (header!['file_hash'] as String?) ?? '',
+            );
+            pendingReq = req;
+            _activeReqs.add(req);
+            if (!_reqController.isClosed) _reqController.add(req);
+            try {
+              approved = await req.finished.timeout(
+                const Duration(seconds: 60),
+                onTimeout: () => false,
+              );
+            } catch (_) {
+              approved = false;
+            }
+            req.answer(approved);
+            pendingReq = null;
+            _activeReqs.remove(req);
+          }
+
+          try {
+            socket.add([approved ? 1 : 0]);
+            await socket.flush();
+          } catch (_) {}
+
+          if (!approved) {
+            doneFlag = true;
+            socket.destroy();
+            finish();
+            return;
+          }
+          ackSent = true;
+        }
+
+        if (bytes.length - bodyStart >= size) {
+          final fileBytes = Uint8List.fromList(
+            bytes.sublist(bodyStart, bodyStart + size),
+          );
+          final hash = sha256Hex(fileBytes);
+          final claimedHash =
+              (header!['file_hash'] as String?)?.toLowerCase() ?? '';
+          doneFlag = true;
+          if (hash == claimedHash) {
+            final fromIp = socket.remoteAddress.address;
+            _incomingController.add(
+              IncomingTransfer(
+                id: _nextIncomingId++,
+                bareName: validateBareFileName(header!['filename'] as String),
+                bytes: fileBytes,
+                fileHash: hash,
+                lastSentHash: header!['last_sent_hash'] as String?,
+                peerName: resolvePeerName(
+                  fromIp,
+                  header!['from_id'] as String?,
+                ),
+                fromIp: fromIp,
+              ),
+            );
+          }
+          try {
+            await socket.close();
+          } catch (_) {}
+          finish();
+        }
+      } catch (_) {
+        doneFlag = true;
+        pendingReq?.answer(false);
+        socket.destroy();
+        finish();
+      }
+    }
+
+    var chain = Future<void>.value();
+    late final StreamSubscription<List<int>> sub;
+    sub = socket.listen(
+      (chunk) {
+        if (doneFlag) return;
+        buffer.add(chunk);
+        chain = chain.then((_) => process()).catchError((_) {});
+      },
+      onError: (_) {
+        pendingReq?.answer(false);
+        doneFlag = true;
+        finish();
+      },
+      onDone: () {
+        chain = chain.then((_) => process()).then((_) {
+          pendingReq?.answer(false);
+          doneFlag = true;
+          finish();
+        });
+      },
+    );
+
+    await done.future;
+    try {
+      await sub.cancel();
+    } catch (_) {}
+    _clientSockets.remove(socket);
+    socket.destroy();
   }
 
   /// Sends a file to a peer (or any ip:port). Returns null on success or error string.
@@ -401,31 +557,81 @@ class SyncEngine {
     required int port,
   }) async {
     Socket? socket;
+    StreamSubscription<List<int>>? sub;
     try {
       final clean = validateBareFileName(bareName);
       final fileHash = sha256Hex(bytes);
       final lastSentHash = await settings.getLastSentHash(clean);
-      final header = utf8.encode(jsonEncode({
-        'magic': fileMagic,
-        'filename': clean,
-        'size': bytes.length,
-        'file_hash': fileHash,
-        'last_sent_hash': lastSentHash,
-        'from_id': deviceId,
-      }));
-      final headerLenBytes = ByteData(4)..setUint32(0, header.length, Endian.big);
+      final header = utf8.encode(
+        jsonEncode({
+          'magic': fileMagic,
+          'filename': clean,
+          'size': bytes.length,
+          'file_hash': fileHash,
+          'last_sent_hash': lastSentHash,
+          'from_id': deviceId,
+        }),
+      );
+      final headerLenBytes = ByteData(4)
+        ..setUint32(0, header.length, Endian.big);
 
-      socket = await Socket.connect(host, port, timeout: const Duration(seconds: 10));
-      socket.add(headerLenBytes.buffer.asUint8List());
-      socket.add(header);
-      socket.add(bytes);
-      await socket.flush().timeout(const Duration(seconds: 15));
-      await socket.close().timeout(const Duration(seconds: 5));
+      socket = await Socket.connect(
+        host,
+        port,
+        timeout: const Duration(seconds: 10),
+      );
+      final sock = socket;
+      sock.add(headerLenBytes.buffer.asUint8List());
+      sock.add(header);
+      await sock.flush().timeout(const Duration(seconds: 15));
+
+      final ackCompleter = Completer<int>();
+      late final StreamSubscription<List<int>> streamSub;
+      streamSub = sock.listen(
+        (chunk) {
+          if (ackCompleter.isCompleted || chunk.isEmpty) return;
+          streamSub.pause();
+          ackCompleter.complete(chunk[0]);
+        },
+        onError: (_) {
+          if (!ackCompleter.isCompleted) ackCompleter.complete(-1);
+        },
+        onDone: () {
+          if (!ackCompleter.isCompleted) ackCompleter.complete(-1);
+        },
+      );
+
+      sub = streamSub;
+      int ack;
+      try {
+        ack = await ackCompleter.future.timeout(const Duration(seconds: 75));
+      } on TimeoutException {
+        sock.destroy();
+        return '等待对方确认接收超时';
+      }
+      if (ack == 0) {
+        sock.destroy();
+        return '对方拒绝了本次文件接收';
+      }
+      if (ack != 1) {
+        sock.destroy();
+        return '等待对方确认接收失败或连接已断开';
+      }
+
+      sock.add(bytes);
+      await sock.flush().timeout(const Duration(seconds: 30));
+      await sock.close().timeout(const Duration(seconds: 5));
+      try {
+        await sub.cancel();
+      } catch (_) {}
 
       await settings.setLastSentHash(clean, fileHash);
       return null;
     } catch (e) {
       socket?.destroy();
+      try {
+        await sub?.cancel();
+      } catch (_) {}
       return e.toString();
     }
   }
@@ -447,6 +653,14 @@ class SyncEngine {
 
   Future<void> stop() async {
     _running = false;
+    for (final req in _activeReqs.toList()) {
+      req.answer(false);
+    }
+    _activeReqs.clear();
+    for (final s in _clientSockets.toList()) {
+      s.destroy();
+    }
+    _clientSockets.clear();
     _beaconTimer?.cancel();
     _pruneTimer?.cancel();
     _beaconTimer = null;
@@ -466,5 +680,6 @@ class SyncEngine {
     await stop();
     await _peersController.close();
     await _incomingController.close();
+    await _reqController.close();
   }
 }

@@ -43,30 +43,26 @@ class _SyncScreenState extends State<SyncScreen> {
     final p = int.tryParse(_portCtrl.text.trim());
     final name = _nameCtrl.text.trim();
     if (p == null || p < 1024 || p > 65535) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('端口需为 1024–65535 之间的整数')),
-      );
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('端口需为 1024–65535 之间的整数')));
       return;
     }
     if (name.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('设备名称不能为空')),
-      );
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('设备名称不能为空')));
       return;
     }
     setState(() => _savingSettings = true);
     try {
       await widget.app.applySyncSettings(port: p, name: name);
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('同步设置已保存')),
-        );
+        ScaffoldMessenger.of(context)
+            .showSnackBar(const SnackBar(content: Text('同步设置已保存')));
       }
     } catch (e) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('应用同步设置失败: $e')),
-        );
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('应用同步设置失败: $e')));
       }
     } finally {
       if (mounted) setState(() => _savingSettings = false);
@@ -85,9 +81,8 @@ class _SyncScreenState extends State<SyncScreen> {
             icon: const Icon(Icons.wifi_find_outlined),
             onPressed: () {
               app.sync?.sendBeacon();
-              ScaffoldMessenger.of(context).showSnackBar(
-                const SnackBar(content: Text('已广播')),
-              );
+              ScaffoldMessenger.of(context)
+                  .showSnackBar(const SnackBar(content: Text('已广播')));
             },
           ),
         ],
@@ -105,7 +100,10 @@ class _SyncScreenState extends State<SyncScreen> {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text('同步设置', style: Theme.of(context).textTheme.titleSmall),
+                      Text(
+                        '同步设置',
+                        style: Theme.of(context).textTheme.titleSmall,
+                      ),
                       const SizedBox(height: 10),
                       Row(
                         children: [
@@ -135,7 +133,10 @@ class _SyncScreenState extends State<SyncScreen> {
                                 suffixIcon: IconButton(
                                   key: const Key('sync-name-shuffle-btn'),
                                   tooltip: '随机换一个名称',
-                                  icon: const Icon(Icons.casino_outlined, size: 20),
+                                  icon: const Icon(
+                                    Icons.casino_outlined,
+                                    size: 20,
+                                  ),
                                   onPressed: () {
                                     setState(() {
                                       _nameCtrl.text = randomDeviceNickname();
@@ -162,11 +163,20 @@ class _SyncScreenState extends State<SyncScreen> {
                               app.syncRunning ? '已开启' : '未运行',
                               style: TextStyle(
                                 fontSize: 12,
-                                color: app.syncRunning ? Colors.teal : Colors.orange,
+                                color: app.syncRunning
+                                    ? Colors.teal
+                                    : Colors.orange,
                               ),
                             ),
                           ),
                         ],
+                      ),
+                      SwitchListTile(
+                        key: const Key('confirm-receive-switch'),
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text('收到文件时需确认'),
+                        value: app.confirmReceive,
+                        onChanged: (v) => app.setConfirmReceiveFiles(v),
                       ),
                     ],
                   ),
@@ -199,7 +209,10 @@ class _SyncScreenState extends State<SyncScreen> {
                             margin: const EdgeInsets.symmetric(vertical: 3),
                             child: ListTile(
                               dense: true,
-                              leading: const Icon(Icons.devices_outlined, size: 22),
+                              leading: const Icon(
+                                Icons.devices_outlined,
+                                size: 22,
+                              ),
                               title: Text(peer.name),
                               subtitle: Text('${peer.ip}:${peer.port}'),
                             ),

@@ -28,6 +28,7 @@ fn rust_sync_nodes_discover_and_transfer_with_hash_tracking() {
         name: "Rust节点A".to_string(),
         device_id: "rust-node-a".to_string(),
         state_path: tmp.path().join("last_a.json"),
+        confirm_receive: false,
     };
 
     let cfg_b = SyncSettings {
@@ -174,4 +175,140 @@ fn desktop_nickname_defaults_and_migrates_legacy_computer_label() {
     assert!(s3.name.contains('的'));
     let (s4, _) = load_sync_settings_file(&cfg_file, state);
     assert_eq!(s3.name, s4.name);
+}
+
+#[test]
+fn confirm_receive_blocks_body_until_accept_and_rejects_cleanly() {
+    use safe_writing_core::sync::{ReceiveRequestEvent, save_sync_settings_file};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_a = SyncSettings {
+        port: 0,
+        discovery_port: free_udp_port(),
+        name: "Sender".to_string(),
+        device_id: "sender-node".to_string(),
+        state_path: tmp.path().join("a_last.json"),
+        confirm_receive: false,
+    };
+    let mut cfg_b = SyncSettings {
+        name: "Receiver".to_string(),
+        device_id: "receiver-node".to_string(),
+        state_path: tmp.path().join("b_last.json"),
+        confirm_receive: true,
+        ..cfg_a.clone()
+    };
+    cfg_b.discovery_port = free_udp_port();
+
+    let a = SyncEngine::start(cfg_a).unwrap();
+    let b = SyncEngine::start(cfg_b.clone()).unwrap();
+    assert!(b.confirm_receive());
+
+    let save_path = tmp.path().join("sync_settings.json");
+    save_sync_settings_file(&save_path, &cfg_b).unwrap();
+    let (loaded, _) = load_sync_settings_file(&save_path, tmp.path().join("fallback_state.json"));
+    assert!(loaded.confirm_receive);
+
+    fn next_request(b: &SyncEngine) -> ReceiveRequestEvent {
+        let dl = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < dl {
+            match b.try_recv_event() {
+                Some(SyncEvent::ReceiveRequest(r)) => return r,
+                Some(SyncEvent::Incoming(f)) => {
+                    panic!("unexpected incoming before confirm: {}", f.bare_name)
+                }
+                _ => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+        panic!("timed out waiting for receive request");
+    }
+
+    // 1) Reject: sender must not report success, must not record hash, B gets no file.
+    let body1 = b"reject-payload-body".to_vec();
+    let sender1 = a.sender();
+    let body1_c = body1.clone();
+    let b_port = b.tcp_port();
+    let (done_tx1, done_rx1) = std::sync::mpsc::channel();
+    let handle1 = std::thread::spawn(move || {
+        let r = sender1.send_file("127.0.0.1", b_port, "被拒稿件", &body1_c);
+        let _ = done_tx1.send(());
+        r
+    });
+    let req1 = next_request(&b);
+    assert_eq!(req1.bare_name, "被拒稿件");
+    assert_eq!(req1.size, body1.len() as u64);
+    assert_eq!(req1.file_hash, safe_writing_core::state::sha256_hex(&body1));
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        done_rx1.try_recv().is_err(),
+        "sender finished before receiver confirmed!"
+    );
+    assert!(req1.reply_tx.send(false).is_ok());
+    let res1 = handle1.join().unwrap();
+    assert!(res1.is_err(), "reject should return Err, got {res1:?}");
+    assert!(res1.unwrap_err().contains("拒绝"));
+    assert_eq!(a.sender().last_sent_hash("被拒稿件"), None);
+    std::thread::sleep(Duration::from_millis(100));
+    while let Some(ev) = b.try_recv_event() {
+        assert!(
+            !matches!(ev, SyncEvent::Incoming(_)),
+            "received body despite reject"
+        );
+    }
+
+    // 2) Accept: bytes flow only after approval and arrive intact.
+    let body2 = b"approved-payload-body-v2".to_vec();
+    let sender2 = a.sender();
+    let body2_c = body2.clone();
+    let b_port2 = b.tcp_port();
+    let handle2 =
+        std::thread::spawn(move || sender2.send_file("127.0.0.1", b_port2, "已收稿件", &body2_c));
+    let req2 = next_request(&b);
+    assert_eq!(req2.bare_name, "已收稿件");
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(
+        !handle2.is_finished(),
+        "sender must still wait for approval"
+    );
+    assert!(req2.reply_tx.send(true).is_ok());
+    handle2.join().unwrap().unwrap();
+
+    let mut incoming = None;
+    let dl = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < dl {
+        if let Some(SyncEvent::Incoming(f)) = b.try_recv_event() {
+            incoming = Some(f);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    let f = incoming.expect("incoming after approval");
+    assert_eq!(f.bare_name, "已收稿件");
+    assert_eq!(f.bytes, body2);
+    assert_eq!(
+        a.sender().last_sent_hash("已收稿件").as_deref(),
+        Some(f.file_hash.as_str())
+    );
+
+    // 3) Turning the setting off at runtime disables prompting immediately.
+    b.set_confirm_receive(false);
+    assert!(!b.confirm_receive());
+    let body3 = b"auto-after-disable".to_vec();
+    a.send_file("127.0.0.1", b.tcp_port(), "免确认文件", &body3)
+        .unwrap();
+    let mut got_auto = false;
+    let dl3 = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < dl3 {
+        match b.try_recv_event() {
+            Some(SyncEvent::ReceiveRequest(r)) => {
+                panic!("unexpected prompt after disable: {}", r.bare_name)
+            }
+            Some(SyncEvent::Incoming(f)) if f.bare_name == "免确认文件" => {
+                assert_eq!(f.bytes, body3);
+                got_auto = true;
+                break;
+            }
+            _ => std::thread::sleep(Duration::from_millis(15)),
+        }
+    }
+    assert!(got_auto);
 }
