@@ -3,6 +3,7 @@ import 'package:flutter/material.dart'; // ignore: deprecated_member_use
 import '../app_controller.dart';
 import '../core/document_codec.dart';
 import '../core/file_store.dart';
+import '../core/sync_engine.dart';
 import 'chat_screen.dart';
 import 'editor_screen.dart';
 import 'reader_screen.dart';
@@ -248,6 +249,96 @@ class _FileListScreenState extends State<FileListScreen> {
     await _refreshSavedMap();
   }
 
+  Future<void> _showSendToDeviceSheet(String bareName) async {
+    if (!app.syncRunning || app.sync == null) {
+      try {
+        await app.ensureSyncStarted();
+      } catch (_) {}
+    }
+    final engine = app.sync;
+    if (engine == null || !mounted) {
+      if (mounted) app.showToast('同步服务未启动', isError: true);
+      return;
+    }
+    engine.sendBeacon();
+
+    await showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      builder: (sheetCtx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 14, 8, 20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  const Expanded(
+                    child: Text('发送到设备', style: TextStyle(fontSize: 17, fontWeight: FontWeight.w600)),
+                  ),
+                  IconButton(
+                    key: const Key('send-peer-refresh-btn'),
+                    tooltip: '重新搜索',
+                    icon: const Icon(Icons.refresh, size: 20),
+                    onPressed: () => engine.sendBeacon(),
+                  ),
+                  IconButton(
+                    tooltip: '关闭',
+                    icon: const Icon(Icons.close, size: 20),
+                    onPressed: () => Navigator.of(sheetCtx).pop(),
+                  ),
+                ],
+              ),
+              StreamBuilder<List<SyncPeer>>(
+                stream: engine.peersStream,
+                initialData: engine.currentPeers,
+                builder: (context, snap) {
+                  final peers = snap.data ?? const <SyncPeer>[];
+                  if (peers.isEmpty) {
+                    return const Padding(
+                      padding: EdgeInsets.symmetric(vertical: 26),
+                      child: Center(
+                        child: Text('正在搜索附近设备…', style: TextStyle(color: Colors.grey)),
+                      ),
+                    );
+                  }
+                  return ConstrainedBox(
+                    constraints: const BoxConstraints(maxHeight: 360),
+                    child: ListView.builder(
+                      shrinkWrap: true,
+                      itemCount: peers.length,
+                      itemBuilder: (ctx, idx) {
+                        final peer = peers[idx];
+                        return Card(
+                          margin: const EdgeInsets.symmetric(vertical: 3),
+                          child: ListTile(
+                            key: ValueKey('send-peer-item-${peer.id}'),
+                            leading: const Icon(Icons.devices_outlined),
+                            title: Text(peer.name),
+                            subtitle: Text('${peer.ip}:${peer.port}', style: const TextStyle(fontSize: 12)),
+                            onTap: () async {
+                              Navigator.of(sheetCtx).pop();
+                              final err = await app.sendCurrentFileToPeer(peer, bareName);
+                              app.showToast(
+                                err == null ? '已发送《$bareName》到 ${peer.name}' : '发送失败: $err',
+                                isError: err != null,
+                              );
+                            },
+                          ),
+                        );
+                      },
+                    ),
+                  );
+                },
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   Future<void> _showManageDialog(String bareName) async {
     final hasSaved = await app.hasSavedPassword(bareName);
     if (!mounted) return;
@@ -277,6 +368,15 @@ class _FileListScreenState extends State<FileListScreen> {
                 } else {
                   if (mounted) _showPasswordDialog(bareName);
                 }
+              },
+            ),
+            ListTile(
+              key: const Key('file-menu-send-btn'),
+              leading: const Icon(Icons.send_outlined),
+              title: const Text('发送文件'),
+              onTap: () {
+                Navigator.of(sheetCtx).pop();
+                _showSendToDeviceSheet(bareName);
               },
             ),
             ListTile(

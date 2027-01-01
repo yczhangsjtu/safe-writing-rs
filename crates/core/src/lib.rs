@@ -4,6 +4,7 @@ pub mod core;
 pub mod data_structures;
 pub mod encode;
 pub mod error;
+pub mod nickname;
 pub mod png;
 pub mod safe_note;
 pub mod state;

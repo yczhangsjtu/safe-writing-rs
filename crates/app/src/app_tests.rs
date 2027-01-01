@@ -1348,7 +1348,6 @@ fn desktop_sync_incoming_rules_and_real_tcp_send(cx: &mut TestAppContext) {
             };
             let key = peer.key();
             this.sync_peers = vec![peer];
-            this.selected_sync_peer_key = Some(key.clone());
             this.send_local_file_to_peer("existing", &key, cx);
         });
     });
@@ -1377,21 +1376,22 @@ fn free_test_udp_port() -> u16 {
 }
 
 #[gpui::test]
-fn sync_overlay_ui_clicks_select_peer_and_send_correct_file(cx: &mut TestAppContext) {
-    fn dbg(vcx: &mut VisualTestContext, sel: String) -> gpui::Bounds<gpui::Pixels> {
-        vcx.debug_bounds(Box::leak(sel.into_boxed_str())).unwrap()
-    }
-
+fn sync_file_menu_to_device_picker_sends_correct_files(cx: &mut TestAppContext) {
     use std::io::Read as _;
     use std::net::TcpListener;
     use std::time::{Duration, Instant};
 
-    fn json_str<'a>(s: &'a str, key: &str) -> &'a str {
+    fn dbg(vcx: &mut VisualTestContext, sel: &str) -> gpui::Bounds<gpui::Pixels> {
+        let owned = sel.to_string();
+        vcx.debug_bounds(Box::leak(owned.into_boxed_str())).unwrap()
+    }
+
+    fn json_str(s: &str, key: &str) -> String {
         let pat = format!("\"{key}\":\"");
         let start = s.find(&pat).map(|i| i + pat.len()).unwrap_or(0);
         let rest = &s[start..];
         let end = rest.find('"').unwrap_or(0);
-        &rest[..end]
+        rest[..end].to_string()
     }
 
     fn json_usize(s: &str, key: &str) -> usize {
@@ -1422,58 +1422,59 @@ fn sync_overlay_ui_clicks_select_peer_and_send_correct_file(cx: &mut TestAppCont
     let expected_alpha = std::fs::read(dir.join("book_alpha.safe")).unwrap();
     let expected_beta = std::fs::read(dir.join("book_beta.safe")).unwrap();
 
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let recv_port = listener.local_addr().unwrap().port();
-    let (frame_tx, frame_rx) = std::sync::mpsc::channel::<(String, Vec<u8>, Option<String>)>();
-    std::thread::spawn(move || {
-        for stream in listener.incoming().take(2) {
-            let Ok(mut s) = stream else { break };
-            let mut len_buf = [0u8; 4];
-            if s.read_exact(&mut len_buf).is_err() {
-                break;
+    let l1 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port1 = l1.local_addr().unwrap().port();
+    let l2 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port2 = l2.local_addr().unwrap().port();
+    let (frame_tx, frame_rx) = std::sync::mpsc::channel::<(u32, String, Vec<u8>)>();
+
+    for (tag, listener) in [(1u32, l1), (2u32, l2)] {
+        let tx = frame_tx.clone();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut len_buf = [0u8; 4];
+                if stream.read_exact(&mut len_buf).is_err() {
+                    return;
+                }
+                let hlen = u32::from_be_bytes(len_buf) as usize;
+                let mut hbuf = vec![0u8; hlen];
+                if stream.read_exact(&mut hbuf).is_err() {
+                    return;
+                }
+                let hstr = String::from_utf8(hbuf).unwrap_or_default();
+                let size = json_usize(&hstr, "size");
+                let mut body = vec![0u8; size];
+                if stream.read_exact(&mut body).is_err() {
+                    return;
+                }
+                let _ = tx.send((tag, json_str(&hstr, "filename"), body));
             }
-            let hlen = u32::from_be_bytes(len_buf) as usize;
-            let mut hbuf = vec![0u8; hlen];
-            if s.read_exact(&mut hbuf).is_err() {
-                break;
-            }
-            let hstr = String::from_utf8(hbuf).unwrap_or_default();
-            let size = json_usize(&hstr, "size");
-            let mut body = vec![0u8; size];
-            if s.read_exact(&mut body).is_err() {
-                break;
-            }
-            let last_hash = if hstr.contains("\"last_sent_hash\":null") {
-                None
-            } else {
-                Some(json_str(&hstr, "last_sent_hash").to_string())
-            };
-            let _ = frame_tx.send((json_str(&hstr, "filename").to_string(), body, last_hash));
-        }
-    });
+        });
+    }
+    drop(frame_tx);
 
     let (view, vcx) = mount_root(cx, core, config_path);
     draw(vcx);
 
-    vcx.update(|window, cx| {
+    vcx.update(|_, cx| {
         view.update(cx, |this, cx| {
             this.sync_cfg.port = 0;
             this.sync_cfg.discovery_port = free_test_udp_port();
-            this.sync_cfg.state_path = tmp.path().join("last_sent.json");
-            this.toggle_sync_overlay(window, cx);
+            this.sync_cfg.state_path = tmp.path().join("tx_last.json");
+            this.start_sync_for_test_only(cx);
             this.files = vec!["book_alpha".to_string(), "book_beta".to_string()];
             this.sync_peers = vec![
                 safe_writing_core::sync::PeerInfo {
                     id: "ui-peer-1".to_string(),
-                    name: "目标一号".to_string(),
+                    name: "附近手机".to_string(),
                     ip: "127.0.0.1".to_string(),
-                    port: recv_port,
+                    port: port1,
                 },
                 safe_writing_core::sync::PeerInfo {
                     id: "ui-peer-2".to_string(),
-                    name: "目标二号".to_string(),
+                    name: "附近平板".to_string(),
                     ip: "127.0.0.1".to_string(),
-                    port: 9,
+                    port: port2,
                 },
             ];
             cx.notify();
@@ -1481,43 +1482,35 @@ fn sync_overlay_ui_clicks_select_peer_and_send_correct_file(cx: &mut TestAppCont
     });
     draw(vcx);
 
-    // Unselected send click produces visible guidance status.
-    let alpha_btn = dbg(vcx, "sync-send-file-btn-book_alpha".to_string());
-    vcx.simulate_click(alpha_btn.center(), gpui::Modifiers::default());
+    let bg_exec = vcx.update(|_, cx| cx.background_executor().clone());
+
+    // Send book_beta to peer 1 via row menu -> 发送文件 -> device picker.
+    let more_beta = dbg(vcx, "file-more-book_beta");
+    vcx.simulate_click(more_beta.center(), gpui::Modifiers::default());
     vcx.run_until_parked();
-    let st_none = vcx.update(|_, cx| view.read(cx).sync_status.to_string());
-    assert!(
-        st_none.contains("请先"),
-        "expected visible prompt when nothing selected, got {st_none}"
+    draw(vcx);
+    assert_eq!(
+        vcx.update(|_, cx| view.read(cx).file_action_menu_target.clone())
+            .as_deref(),
+        Some("book_beta")
     );
 
-    // Click peer 2 then peer 1 -> peer 1 selected.
-    let p2_b = dbg(vcx, "sync-peer-ui-peer-2".to_string());
-    vcx.simulate_click(p2_b.center(), gpui::Modifiers::default());
+    let send_btn = dbg(vcx, "file-action-send-btn");
+    vcx.simulate_click(send_btn.center(), gpui::Modifiers::default());
     vcx.run_until_parked();
     draw(vcx);
-    let p1_b = dbg(vcx, "sync-peer-ui-peer-1".to_string());
-    vcx.simulate_click(p1_b.center(), gpui::Modifiers::default());
-    vcx.run_until_parked();
-    draw(vcx);
-    let sel = vcx.update(|_, cx| view.read(cx).selected_sync_peer_key.clone());
-    assert_eq!(sel.as_deref(), Some("ui-peer-1"));
+    assert_eq!(
+        vcx.update(|_, cx| view.read(cx).send_device_picker_target.clone())
+            .as_deref(),
+        Some("book_beta")
+    );
 
-    // Peer key is stable even when peer source IP changes (multi-NIC beacon updates).
-    let p_ip_changed = safe_writing_core::sync::PeerInfo {
-        id: "ui-peer-1".to_string(),
-        name: "目标一号".to_string(),
-        ip: "192.168.0.55".to_string(),
-        port: recv_port,
-    };
-    assert_eq!(p_ip_changed.key(), "ui-peer-1");
+    let dev1 = dbg(vcx, "send-device-item-ui-peer-1");
+    vcx.simulate_click(dev1.center(), gpui::Modifiers::default());
 
-    // Click book_beta's button -> receiver gets book_beta (proves unique per-row element ids).
-    let beta_btn = dbg(vcx, "sync-send-file-btn-book_beta".to_string());
-    vcx.simulate_click(beta_btn.center(), gpui::Modifiers::default());
-    let deadline = Instant::now() + Duration::from_secs(5);
     let mut got1 = None;
-    while Instant::now() < deadline {
+    let dl1 = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < dl1 {
         vcx.run_until_parked();
         if let Ok(v) = frame_rx.try_recv() {
             got1 = Some(v);
@@ -1525,33 +1518,47 @@ fn sync_overlay_ui_clicks_select_peer_and_send_correct_file(cx: &mut TestAppCont
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    let (name1, bytes1, _) =
-        got1.expect("first TCP frame received after clicking book_beta button");
+    let (tag1, name1, bytes1) = got1.expect("peer 1 receives TCP frame");
+    assert_eq!(tag1, 1);
     assert_eq!(name1, "book_beta");
     assert_eq!(bytes1, expected_beta);
-    let bg_exec = vcx.update(|_, cx| cx.background_executor().clone());
+
     let mut st1 = String::new();
     for _ in 0..100 {
         bg_exec.advance_clock(Duration::from_millis(60));
         vcx.run_until_parked();
-        st1 = vcx.update(|_, cx| view.read(cx).sync_status.to_string());
+        st1 = vcx.update(|_, cx| view.read(cx).status.to_string());
         if st1.contains("已发送") {
             break;
         }
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(10));
     }
     assert!(
         st1.contains("已发送《book_beta》"),
-        "status after beta send: {st1}"
+        "toast status after beta send: {st1}"
+    );
+    assert!(
+        vcx.update(|_, cx| view.read(cx).send_device_picker_target.clone())
+            .is_none(),
+        "device picker closed after sending"
     );
 
-    // Click book_alpha's button -> receiver gets book_alpha.
+    // Send book_alpha to peer 2 via its own menu.
     draw(vcx);
-    let alpha_btn2 = dbg(vcx, "sync-send-file-btn-book_alpha".to_string());
-    vcx.simulate_click(alpha_btn2.center(), gpui::Modifiers::default());
-    let deadline2 = Instant::now() + Duration::from_secs(5);
+    let more_alpha = dbg(vcx, "file-more-book_alpha");
+    vcx.simulate_click(more_alpha.center(), gpui::Modifiers::default());
+    vcx.run_until_parked();
+    draw(vcx);
+    let send_btn2 = dbg(vcx, "file-action-send-btn");
+    vcx.simulate_click(send_btn2.center(), gpui::Modifiers::default());
+    vcx.run_until_parked();
+    draw(vcx);
+    let dev2 = dbg(vcx, "send-device-item-ui-peer-2");
+    vcx.simulate_click(dev2.center(), gpui::Modifiers::default());
+
     let mut got2 = None;
-    while Instant::now() < deadline2 {
+    let dl2 = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < dl2 {
         vcx.run_until_parked();
         if let Ok(v) = frame_rx.try_recv() {
             got2 = Some(v);
@@ -1559,22 +1566,25 @@ fn sync_overlay_ui_clicks_select_peer_and_send_correct_file(cx: &mut TestAppCont
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    let (name2, bytes2, _) =
-        got2.expect("second TCP frame received after clicking book_alpha button");
+    let (tag2, name2, bytes2) = got2.expect("peer 2 receives TCP frame");
+    assert_eq!(tag2, 2);
     assert_eq!(name2, "book_alpha");
     assert_eq!(bytes2, expected_alpha);
-    let mut st2 = String::new();
-    for _ in 0..100 {
-        bg_exec.advance_clock(Duration::from_millis(60));
-        vcx.run_until_parked();
-        st2 = vcx.update(|_, cx| view.read(cx).sync_status.to_string());
-        if st2.contains("已发送") {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
+
+    // Sync settings overlay: random nickname button fills name input with word-pool nickname.
+    vcx.update(|_, cx| {
+        view.update(cx, |this, cx| {
+            this.sync_overlay_open = true;
+            cx.notify();
+        });
+    });
+    draw(vcx);
+    let rand_btn = dbg(vcx, "sync-random-name-btn");
+    vcx.simulate_click(rand_btn.center(), gpui::Modifiers::default());
+    vcx.run_until_parked();
+    let name_val = vcx.update(|_, cx| view.read(cx).sync_name_input.read(cx).value().to_string());
     assert!(
-        st2.contains("已发送《book_alpha》"),
-        "status after alpha send: {st2}"
+        name_val.contains('的'),
+        "random nickname filled into input: {name_val}"
     );
 }

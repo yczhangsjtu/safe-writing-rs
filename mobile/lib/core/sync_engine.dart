@@ -3,6 +3,8 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
+
 import 'file_store.dart';
 import 'safe_crypto.dart';
 import 'settings_store.dart';
@@ -117,6 +119,15 @@ class SyncEngine {
   bool _running = false;
 
   Stream<List<SyncPeer>> get peersStream => _peersController.stream;
+
+  @visibleForTesting
+  void debugSeedPeersForTest(List<SyncPeer> peers) {
+    _peers.clear();
+    for (final p in peers) {
+      _peers[p.id] = p;
+    }
+    _emitPeers();
+  }
   List<SyncPeer> get currentPeers => _peers.values.toList()
     ..sort((a, b) => a.name.compareTo(b.name));
   Stream<IncomingTransfer> get incomingStream => _incomingController.stream;

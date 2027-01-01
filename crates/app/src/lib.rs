@@ -239,8 +239,9 @@ pub struct SafeWritingView {
     pub sync_port_input: Entity<InputState>,
     pub sync_name_input: Entity<InputState>,
     sync_peers_scroll: ScrollHandle,
-    sync_files_scroll: ScrollHandle,
-    pub selected_sync_peer_key: Option<String>,
+    send_picker_scroll: ScrollHandle,
+    pub file_action_menu_target: Option<String>,
+    pub send_device_picker_target: Option<String>,
     pub sync_status: SharedString,
     sync_incoming_queue: VecDeque<SyncPendingIncoming>,
     pub active_sync_incoming: Option<SyncPendingIncoming>,
@@ -379,8 +380,9 @@ impl SafeWritingView {
             sync_port_input,
             sync_name_input,
             sync_peers_scroll: ScrollHandle::new(),
-            sync_files_scroll: ScrollHandle::new(),
-            selected_sync_peer_key: None,
+            send_picker_scroll: ScrollHandle::new(),
+            file_action_menu_target: None,
+            send_device_picker_target: None,
             sync_status: "".into(),
             sync_incoming_queue: VecDeque::new(),
             active_sync_incoming: None,
@@ -1552,11 +1554,6 @@ impl SafeWritingView {
             match ev {
                 SyncEvent::PeersChanged(list) => {
                     self.sync_peers = list;
-                    if let Some(sel) = &self.selected_sync_peer_key
-                        && !self.sync_peers.iter().any(|p| p.key() == *sel)
-                    {
-                        self.selected_sync_peer_key = None;
-                    }
                     cx.notify();
                 }
                 SyncEvent::Incoming(incoming) => {
@@ -1810,18 +1807,24 @@ impl SafeWritingView {
             .find(|p| p.key() == peer_key)
             .cloned()
         else {
-            self.sync_status = "请先选择一台目标设备".into();
+            self.sync_status = "目标设备已离线，请重新选择".into();
+            self.status = self.sync_status.clone();
+            self.status_is_error = true;
             cx.notify();
             return;
         };
         let Some(engine) = self.sync_engine.as_ref() else {
             self.sync_status = "同步引擎未启动".into();
+            self.status = self.sync_status.clone();
+            self.status_is_error = true;
             cx.notify();
             return;
         };
         let path = self.local_safe_path(bare_name, cx);
         let Ok(bytes) = std::fs::read(&path) else {
             self.sync_status = format!("读取《{bare_name}》失败").into();
+            self.status = self.sync_status.clone();
+            self.status_is_error = true;
             cx.notify();
             return;
         };
@@ -1829,6 +1832,8 @@ impl SafeWritingView {
         let name_for_status = bare_name.to_string();
         let peer_name = peer.name.clone();
         self.sync_status = format!("正在发送《{bare_name}》到 {peer_name}…").into();
+        self.status = self.sync_status.clone();
+        self.status_is_error = false;
         cx.notify();
 
         let (done_tx, done_rx) = std::sync::mpsc::channel();
@@ -1844,16 +1849,19 @@ impl SafeWritingView {
                     .await;
                 if let Ok(res) = done_rx.try_recv() {
                     let _ = weak.update(cx, |this, cx| {
-                        match res {
+                        match &res {
                             Ok(()) => {
                                 this.sync_status =
                                     format!("已发送《{name_for_status}》到 {peer_name}").into();
+                                this.status_is_error = false;
                             }
                             Err(e) => {
                                 this.sync_status =
                                     format!("发送《{name_for_status}》失败: {e}").into();
+                                this.status_is_error = true;
                             }
                         }
+                        this.status = this.sync_status.clone();
                         cx.notify();
                     });
                     break;
@@ -2141,6 +2149,16 @@ impl Render for SafeWritingView {
         } else {
             root
         };
+        let root = if self.file_action_menu_target.is_some() {
+            root.child(self.render_file_action_modal(&weak, &pal, cx))
+        } else {
+            root
+        };
+        let root = if self.send_device_picker_target.is_some() {
+            root.child(self.render_send_device_picker_modal(&weak, &pal, cx))
+        } else {
+            root
+        };
         let root = if self.active_sync_incoming.is_some() {
             root.child(self.render_sync_incoming_overlay(&weak, &pal, cx))
         } else {
@@ -2182,6 +2200,9 @@ impl SafeWritingView {
             let w = weak.clone();
             let fname = f.clone();
             let fname_for_open = f.clone();
+            let w_more = weak.clone();
+            let more_sel = format!("file-more-{f}");
+            let menu_target_name = f.clone();
             file_list = file_list.child(
                 div()
                     .id(format!("file-item-{f}"))
@@ -2216,6 +2237,28 @@ impl SafeWritingView {
                             .text_size(px(15.))
                             .text_color(pal.text_primary)
                             .child(f.clone()),
+                    )
+                    .child(
+                        div()
+                            .id(format!("file-more-{f}"))
+                            .debug_selector(move || more_sel.clone())
+                            .w(px(24.))
+                            .h(px(24.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(4.))
+                            .text_color(pal.text_muted)
+                            .cursor_pointer()
+                            .child("⋮")
+                            .on_click(move |_ev, _window, cx| {
+                                cx.stop_propagation();
+                                if let Some(view) = w_more.upgrade() {
+                                    view.update(cx, |this, cx| {
+                                        this.open_file_action_menu(&menu_target_name, cx);
+                                    });
+                                }
+                            }),
                     )
                     .on_click(move |_ev, window, cx| {
                         if let Some(view) = w.upgrade() {
@@ -3426,6 +3469,274 @@ pub fn run(opts: LaunchOptions) -> bool {
 }
 
 impl SafeWritingView {
+    pub fn open_file_action_menu(&mut self, bare_name: &str, cx: &mut Context<Self>) {
+        self.file_action_menu_target = Some(bare_name.to_string());
+        self.send_device_picker_target = None;
+        cx.notify();
+    }
+
+    pub fn open_file_send_picker(
+        &mut self,
+        bare_name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.file_action_menu_target = None;
+        if self.sync_engine.is_none()
+            && let Err(e) = self.start_sync_listener(window, cx)
+        {
+            self.status = format!("同步服务启动失败: {e}").into();
+            self.status_is_error = true;
+            cx.notify();
+            return;
+        }
+        if let Some(engine) = self.sync_engine.as_ref() {
+            engine.send_beacon_now();
+        }
+        self.send_device_picker_target = Some(bare_name.to_string());
+        cx.notify();
+    }
+
+    pub fn randomize_sync_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let nick = safe_writing_core::nickname::random_nickname();
+        self.sync_name_input
+            .update(cx, |inp, cx| inp.set_value(nick.as_str(), window, cx));
+        self.sync_status = format!("已生成随机昵称 {nick}").into();
+        cx.notify();
+    }
+
+    fn render_file_action_modal(
+        &self,
+        weak: &WeakEntity<SafeWritingView>,
+        pal: &theme::Palette,
+        _cx: &Context<Self>,
+    ) -> gpui::AnyElement {
+        let Some(name) = self.file_action_menu_target.clone() else {
+            return div().into_any_element();
+        };
+        let name_for_send = name.clone();
+        let w_send = weak.clone();
+        div()
+            .id("file-action-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(gpui::rgba(0x00000077))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .w(px(420.))
+                    .rounded(px(12.))
+                    .bg(pal.bg_modal)
+                    .border_1()
+                    .border_color(pal.border_faint)
+                    .p_4()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(div().text_base().child(format!("文件《{name}》")))
+                    .child(
+                        div()
+                            .id("file-action-send-btn")
+                            .debug_selector(|| "file-action-send-btn".to_string())
+                            .w_full()
+                            .px_3()
+                            .py_2()
+                            .rounded(px(8.))
+                            .bg(pal.accent)
+                            .text_color(pal.accent_text)
+                            .text_size(px(14.))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child("发送文件")
+                            .on_click(move |_ev, window, cx| {
+                                if let Some(v) = w_send.upgrade() {
+                                    let n = name_for_send.clone();
+                                    v.update(cx, |this, cx| {
+                                        this.open_file_send_picker(&n, window, cx)
+                                    });
+                                }
+                            }),
+                    )
+                    .child(h_flex().justify_end().child(Self::sync_overlay_btn(
+                        "file-action-cancel-btn",
+                        "取消",
+                        pal.hover_bg,
+                        pal.text_primary,
+                        pal,
+                        {
+                            let w = weak.clone();
+                            move |_ev, _window, cx| {
+                                if let Some(v) = w.upgrade() {
+                                    v.update(cx, |this, cx| {
+                                        this.file_action_menu_target = None;
+                                        cx.notify();
+                                    });
+                                }
+                            }
+                        },
+                    ))),
+            )
+            .into_any_element()
+    }
+
+    fn render_send_device_picker_modal(
+        &self,
+        weak: &WeakEntity<SafeWritingView>,
+        pal: &theme::Palette,
+        _cx: &Context<Self>,
+    ) -> gpui::AnyElement {
+        let Some(bare_name) = self.send_device_picker_target.clone() else {
+            return div().into_any_element();
+        };
+        let mut list = div()
+            .id("send-picker-list")
+            .max_h(px(320.))
+            .w_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.send_picker_scroll)
+            .flex()
+            .flex_col()
+            .gap(px(6.));
+
+        if self.sync_peers.is_empty() {
+            list = list.child(
+                div()
+                    .py_4()
+                    .text_size(px(13.))
+                    .text_color(pal.text_muted)
+                    .child("正在搜索附近设备…"),
+            );
+        }
+        for peer in &self.sync_peers {
+            let pid = peer.id.clone();
+            let sel = format!("send-device-item-{}", peer.id);
+            let pname = peer.name.clone();
+            let pip = format!("{}:{}", peer.ip, peer.port);
+            let bare_for_send = bare_name.clone();
+            let w_row = weak.clone();
+            list = list.child(
+                div()
+                    .id(format!("send-device-item-{}", peer.id))
+                    .debug_selector(move || sel.clone())
+                    .w_full()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(8.))
+                    .bg(pal.bg_card)
+                    .border_1()
+                    .border_color(pal.border_faint)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(pal.hover_bg))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(14.))
+                            .text_color(pal.text_primary)
+                            .child(pname),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(pal.text_muted)
+                            .child(pip),
+                    )
+                    .on_click(move |_ev, _window, cx| {
+                        if let Some(v) = w_row.upgrade() {
+                            let peer_key = pid.clone();
+                            let bare = bare_for_send.clone();
+                            v.update(cx, |this, cx| {
+                                this.send_device_picker_target = None;
+                                this.send_local_file_to_peer(&bare, &peer_key, cx);
+                            });
+                        }
+                    }),
+            );
+        }
+
+        div()
+            .id("send-picker-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(gpui::rgba(0x00000077))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .w(px(560.))
+                    .rounded(px(12.))
+                    .bg(pal.bg_modal)
+                    .border_1()
+                    .border_color(pal.border_faint)
+                    .p_4()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_base()
+                                    .child(format!("发送《{bare_name}》到设备")),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .child(Self::sync_overlay_btn(
+                                        "send-picker-refresh-btn",
+                                        "重新搜索",
+                                        pal.hover_bg,
+                                        pal.text_primary,
+                                        pal,
+                                        {
+                                            let w = weak.clone();
+                                            move |_ev, _window, cx| {
+                                                if let Some(v) = w.upgrade() {
+                                                    v.update(cx, |this, _cx| {
+                                                        if let Some(engine) =
+                                                            this.sync_engine.as_ref()
+                                                        {
+                                                            engine.send_beacon_now();
+                                                        }
+                                                    });
+                                                }
+                                            }
+                                        },
+                                    ))
+                                    .child(Self::sync_overlay_btn(
+                                        "send-picker-close-btn",
+                                        "取消",
+                                        pal.hover_bg,
+                                        pal.text_primary,
+                                        pal,
+                                        {
+                                            let w = weak.clone();
+                                            move |_ev, _window, cx| {
+                                                if let Some(v) = w.upgrade() {
+                                                    v.update(cx, |this, cx| {
+                                                        this.send_device_picker_target = None;
+                                                        cx.notify();
+                                                    });
+                                                }
+                                            }
+                                        },
+                                    )),
+                            ),
+                    )
+                    .child(list),
+            )
+            .into_any_element()
+    }
+
     fn render_sync_overlay(
         &mut self,
         weak: &WeakEntity<SafeWritingView>,
@@ -3434,19 +3745,17 @@ impl SafeWritingView {
     ) -> gpui::AnyElement {
         let status = self.sync_status.clone();
         let peers = self.sync_peers.clone();
-        let files = self.files.clone();
-        let selected_key = self.selected_sync_peer_key.clone();
         let cfg_port = self.sync_cfg.port;
 
         let mut peer_list = div()
             .id("sync-peer-list")
-            .h(px(140.))
+            .max_h(px(260.))
             .w_full()
             .overflow_y_scroll()
             .track_scroll(&self.sync_peers_scroll)
             .flex()
             .flex_col()
-            .gap(px(3.));
+            .gap(px(6.));
 
         if peers.is_empty() {
             peer_list = peer_list.child(
@@ -3454,70 +3763,15 @@ impl SafeWritingView {
                     .py_3()
                     .text_size(px(13.))
                     .text_color(pal.text_muted)
-                    .child("正在局域网内自动搜索设备…（请确保手机/电脑在同一 Wi-Fi 下已开启同步）"),
+                    .child("正在局域网内自动搜索设备…"),
             );
         }
         for peer in &peers {
-            let pkey = peer.key();
-            let is_sel = selected_key.as_deref() == Some(pkey.as_str());
-            let w = weak.clone();
-            let peer_sel = format!("sync-peer-{}", pkey);
-            peer_list =
-                peer_list.child(
-                    div()
-                        .id(format!("sync-peer-{}", pkey))
-                        .debug_selector(move || peer_sel.clone())
-                        .px_3()
-                        .py_2()
-                        .rounded(px(6.))
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .gap_3()
-                        .bg(if is_sel { pal.selected_bg } else { pal.bg_card })
-                        .border_1()
-                        .border_color(if is_sel { pal.accent } else { pal.border_faint })
-                        .child(div().text_size(px(13.)).text_color(pal.text_primary).child(
-                            if is_sel {
-                                format!("{}（已选中）", peer.name)
-                            } else {
-                                peer.name.clone()
-                            },
-                        ))
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(pal.text_muted)
-                                .child(format!("{}:{}", peer.ip, peer.port)),
-                        )
-                        .on_click(move |_ev, _window, cx| {
-                            if let Some(v) = w.upgrade() {
-                                v.update(cx, |this, cx| {
-                                    this.selected_sync_peer_key = Some(pkey.clone());
-                                    cx.notify();
-                                });
-                            }
-                        }),
-                );
-        }
-
-        let mut send_list = div()
-            .id("sync-send-file-list")
-            .h(px(150.))
-            .w_full()
-            .overflow_y_scroll()
-            .track_scroll(&self.sync_files_scroll)
-            .flex()
-            .flex_col()
-            .gap(px(4.));
-        for f in files {
-            let fname = f.clone();
-            let btn_id = format!("sync-send-file-btn-{fname}");
-            let w = weak.clone();
-            send_list = send_list.child(
+            peer_list = peer_list.child(
                 div()
+                    .w_full()
                     .px_3()
-                    .py_1p5()
+                    .py_2()
                     .rounded(px(6.))
                     .flex()
                     .items_center()
@@ -3527,28 +3781,14 @@ impl SafeWritingView {
                         div()
                             .text_size(px(13.))
                             .text_color(pal.text_primary)
-                            .child(f.clone()),
+                            .child(peer.name.clone()),
                     )
-                    .child(Self::sync_overlay_btn(
-                        btn_id.as_str(),
-                        "发送到选中设备",
-                        pal.accent,
-                        pal.accent_text,
-                        pal,
-                        move |_ev, _window, cx| {
-                            if let Some(v) = w.upgrade() {
-                                v.update(cx, |this, cx| {
-                                    let sel = this.selected_sync_peer_key.clone();
-                                    if let Some(key) = sel {
-                                        this.send_local_file_to_peer(&fname, &key, cx);
-                                    } else {
-                                        this.sync_status = "请先在上方点击选择一台目标设备".into();
-                                        cx.notify();
-                                    }
-                                });
-                            }
-                        },
-                    )),
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(pal.text_muted)
+                            .child(format!("{}:{}", peer.ip, peer.port)),
+                    ),
             );
         }
 
@@ -3562,8 +3802,7 @@ impl SafeWritingView {
             .justify_center()
             .child(
                 div()
-                    .w(px(700.))
-                    .h(px(600.))
+                    .w(px(640.))
                     .rounded(px(12.))
                     .bg(pal.bg_modal)
                     .border_1()
@@ -3571,7 +3810,7 @@ impl SafeWritingView {
                     .p_4()
                     .flex()
                     .flex_col()
-                    .gap_2()
+                    .gap_3()
                     .child(
                         h_flex()
                             .w_full()
@@ -3603,10 +3842,37 @@ impl SafeWritingView {
                             .items_center()
                             .gap_2()
                             .flex_wrap()
-                            .child(div().text_size(px(12.)).text_color(pal.text_muted).child("端口"))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(pal.text_muted)
+                                    .child("端口"),
+                            )
                             .child(div().w(px(105.)).child(Input::new(&self.sync_port_input)))
-                            .child(div().text_size(px(12.)).text_color(pal.text_muted).child("本机名称"))
-                            .child(div().w(px(170.)).child(Input::new(&self.sync_name_input)))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(pal.text_muted)
+                                    .child("本机名称"),
+                            )
+                            .child(div().w(px(180.)).child(Input::new(&self.sync_name_input)))
+                            .child(Self::sync_overlay_btn(
+                                "sync-random-name-btn",
+                                "随机昵称",
+                                pal.hover_bg,
+                                pal.text_primary,
+                                pal,
+                                {
+                                    let w = weak.clone();
+                                    move |_ev, window, cx| {
+                                        if let Some(v) = w.upgrade() {
+                                            v.update(cx, |this, cx| {
+                                                this.randomize_sync_name(window, cx);
+                                            });
+                                        }
+                                    }
+                                },
+                            ))
                             .child(Self::sync_overlay_btn(
                                 "sync-save-settings-btn",
                                 "保存设置",
@@ -3618,8 +3884,11 @@ impl SafeWritingView {
                                     move |_ev, _window, cx| {
                                         if let Some(v) = w.upgrade() {
                                             v.update(cx, |this, cx| {
-                                                if let Err(e) = this.apply_sync_settings_inputs(cx) {
-                                                    this.sync_status = e.into();
+                                                if let Err(e) = this.apply_sync_settings_inputs(cx)
+                                                {
+                                                    this.sync_status = e.clone().into();
+                                                    this.status = e.into();
+                                                    this.status_is_error = true;
                                                     cx.notify();
                                                 }
                                             });
@@ -3641,35 +3910,23 @@ impl SafeWritingView {
                             .text_color(pal.text_primary)
                             .child(status),
                     )
-                    .child(div().text_size(px(13.)).child(format!("自动发现的设备（{}）", self.sync_peers.len())))
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .child(format!("附近设备（{}）", self.sync_peers.len())),
+                    )
                     .child(peer_list)
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(pal.text_primary)
-                            .child(match self
-                                .selected_sync_peer_key
-                                .as_deref()
-                                .and_then(|k| peers.iter().find(|p| p.key() == k))
-                            {
-                                Some(p) => format!("当前发送目标：{}（{}:{}）", p.name, p.ip, p.port),
-                                None => "当前发送目标：未选择（请先点击上方一台设备）".to_string(),
-                            }),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(pal.text_muted)
-                            .child("本地 .safe 文件（点右侧按钮发送到当前选中的目标设备）"),
-                    )
-                    .child(send_list)
                     .child(
                         div()
                             .text_size(px(11.))
                             .text_color(pal.text_muted)
                             .child(format!(
-                                "默认端口 {} · 固定 UDP 发现端口 47392 · 同名文件接收支持哈希更新比对 / 改名 / 警告后覆盖",
-                                if cfg_port > 0 { cfg_port } else { DEFAULT_SYNC_PORT }
+                                "默认端口 {}",
+                                if cfg_port > 0 {
+                                    cfg_port
+                                } else {
+                                    DEFAULT_SYNC_PORT
+                                }
                             )),
                     ),
             )

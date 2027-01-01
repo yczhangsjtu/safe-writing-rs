@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:math';
 
+import 'device_nickname.dart';
 import 'prefs_store.dart';
 
 const int defaultSyncPort = 47391;
@@ -100,6 +101,15 @@ class SettingsStore {
   Future<String?> getSyncName() => _prefs.getString('sync_name');
 
   Future<void> setSyncName(String name) => _prefs.setString('sync_name', name);
+
+  Future<String> getOrCreateSyncName() async {
+    final existing = (await getSyncName())?.trim() ?? '';
+    final isLegacyLongRandom = RegExp(r'^设备\s+[0-9a-fA-F]{16,}$').hasMatch(existing);
+    if (existing.isNotEmpty && !isLegacyLongRandom) return existing;
+    final nick = randomDeviceNickname();
+    await setSyncName(nick);
+    return nick;
+  }
 
   Future<String> getOrCreateDeviceId() async {
     final existing = await _prefs.getString('sync_device_id');

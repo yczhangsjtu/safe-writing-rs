@@ -147,6 +147,13 @@ class AppController extends ChangeNotifier {
 
   SyncEngine? _sync;
   SyncEngine? get sync => _sync;
+
+  @visibleForTesting
+  void debugAttachSyncEngineForTest(SyncEngine engine) {
+    _sync = engine;
+    syncRunning = true;
+    notifyListeners();
+  }
   bool syncRunning = false;
   StreamSubscription<IncomingTransfer>? _incomingSub;
   final List<IncomingTransfer> _incomingQueue = [];
@@ -288,11 +295,8 @@ class AppController extends ChangeNotifier {
 
   Future<void> ensureSyncStarted() async {
     final port = await settings.getSyncPort();
-    final savedName = await settings.getSyncName();
     final deviceId = await settings.getOrCreateDeviceId();
-    final name = (savedName == null || savedName.trim().isEmpty)
-        ? '设备 $deviceId'
-        : savedName.trim();
+    final name = await settings.getOrCreateSyncName();
 
     if (_sync == null) {
       final engine = SyncEngine(

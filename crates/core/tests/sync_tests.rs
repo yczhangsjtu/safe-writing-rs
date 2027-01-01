@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 use safe_writing_core::sync::SyncEvent;
 use safe_writing_core::sync::{
     DEFAULT_SYNC_PORT, IncomingKind, SyncEngine, SyncSettings, classify_incoming,
+    load_sync_settings_file,
 };
 
 fn free_udp_port() -> u16 {
@@ -144,4 +145,33 @@ fn rust_sync_nodes_discover_and_transfer_with_hash_tracking() {
         Some(&existing_hash),
     );
     assert_eq!(kind_reply, IncomingKind::CleanUpdate);
+}
+
+#[test]
+fn desktop_nickname_defaults_and_migrates_legacy_computer_label() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_file = tmp.path().join("config.toml");
+    let state = tmp.path().join("last.json");
+
+    let (s1, path) = load_sync_settings_file(&cfg_file, state.clone());
+    assert!(
+        s1.name.contains('的'),
+        "default name should be word-pool nickname: {}",
+        s1.name
+    );
+    assert!(
+        path.exists(),
+        "generated nickname must be persisted immediately"
+    );
+    let (s2, _) = load_sync_settings_file(&cfg_file, state.clone());
+    assert_eq!(s1.name, s2.name, "nickname stays stable across reloads");
+
+    // Legacy default "电脑" gets upgraded once to a friendly nickname and saved.
+    let legacy_json =
+        serde_json::json!({"port": 47391, "name": "电脑", "device_id": "abc123"}).to_string();
+    std::fs::write(&path, legacy_json).unwrap();
+    let (s3, _) = load_sync_settings_file(&cfg_file, state.clone());
+    assert!(s3.name.contains('的'));
+    let (s4, _) = load_sync_settings_file(&cfg_file, state);
+    assert_eq!(s3.name, s4.name);
 }

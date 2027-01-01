@@ -81,8 +81,9 @@ pub fn load_sync_settings_file(
         .unwrap_or_else(|| Path::new("."))
         .to_path_buf();
     let settings_file_path = dir.join("sync_settings.json");
+    let file_existed = settings_file_path.exists();
     let mut port = DEFAULT_SYNC_PORT;
-    let mut name = default_host_name();
+    let mut name = String::new();
     let mut device_id = random_device_id();
     if let Ok(text) = fs::read_to_string(&settings_file_path)
         && let Ok(parsed) = serde_json::from_str::<SyncSettingsFile>(&text)
@@ -97,6 +98,10 @@ pub fn load_sync_settings_file(
             device_id = parsed.device_id;
         }
     }
+    let need_new_name = name.trim().is_empty() || name == "电脑";
+    if need_new_name {
+        name = crate::nickname::random_nickname();
+    }
     let settings = SyncSettings {
         port,
         discovery_port: DEFAULT_DISCOVERY_PORT,
@@ -104,6 +109,9 @@ pub fn load_sync_settings_file(
         device_id,
         state_path: default_state_path,
     };
+    if !file_existed || need_new_name {
+        let _ = save_sync_settings_file(&settings_file_path, &settings);
+    }
     (settings, settings_file_path)
 }
 

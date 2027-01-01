@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart'; // ignore: deprecated_member_use
 
 import '../app_controller.dart';
+import '../core/device_nickname.dart';
 import '../core/settings_store.dart';
 import '../core/sync_engine.dart';
 
@@ -16,7 +17,6 @@ class SyncScreen extends StatefulWidget {
 class _SyncScreenState extends State<SyncScreen> {
   late final TextEditingController _portCtrl;
   late final TextEditingController _nameCtrl;
-  SyncPeer? _selectedPeer;
   bool _savingSettings = false;
 
   @override
@@ -27,8 +27,8 @@ class _SyncScreenState extends State<SyncScreen> {
     widget.app.settings.getSyncPort().then((p) {
       if (mounted) _portCtrl.text = '$p';
     });
-    widget.app.settings.getSyncName().then((n) {
-      if (mounted) _nameCtrl.text = n ?? widget.app.sync?.deviceName ?? '';
+    widget.app.settings.getOrCreateSyncName().then((n) {
+      if (mounted) _nameCtrl.text = n;
     });
   }
 
@@ -59,7 +59,7 @@ class _SyncScreenState extends State<SyncScreen> {
       await widget.app.applySyncSettings(port: p, name: name);
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('同步设置已保存并生效')),
+          const SnackBar(content: Text('同步设置已保存')),
         );
       }
     } catch (e) {
@@ -81,12 +81,12 @@ class _SyncScreenState extends State<SyncScreen> {
         title: const Text('局域网文件同步'),
         actions: [
           IconButton(
-            tooltip: '立即广播一次',
+            tooltip: '重新搜索设备',
             icon: const Icon(Icons.wifi_find_outlined),
             onPressed: () {
               app.sync?.sendBeacon();
               ScaffoldMessenger.of(context).showSnackBar(
-                const SnackBar(content: Text('已发送局域网发现广播')),
+                const SnackBar(content: Text('已广播')),
               );
             },
           ),
@@ -105,8 +105,7 @@ class _SyncScreenState extends State<SyncScreen> {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text('同步设置',
-                          style: Theme.of(context).textTheme.titleSmall),
+                      Text('同步设置', style: Theme.of(context).textTheme.titleSmall),
                       const SizedBox(height: 10),
                       Row(
                         children: [
@@ -123,16 +122,26 @@ class _SyncScreenState extends State<SyncScreen> {
                               ),
                             ),
                           ),
-                          const SizedBox(width: 12),
+                          const SizedBox(width: 10),
                           Expanded(
                             flex: 5,
                             child: TextField(
                               key: const Key('sync-name-field'),
                               controller: _nameCtrl,
-                              decoration: const InputDecoration(
+                              decoration: InputDecoration(
                                 labelText: '本机名称',
-                                border: OutlineInputBorder(),
+                                border: const OutlineInputBorder(),
                                 isDense: true,
+                                suffixIcon: IconButton(
+                                  key: const Key('sync-name-shuffle-btn'),
+                                  tooltip: '随机换一个名称',
+                                  icon: const Icon(Icons.casino_outlined, size: 20),
+                                  onPressed: () {
+                                    setState(() {
+                                      _nameCtrl.text = randomDeviceNickname();
+                                    });
+                                  },
+                                ),
                               ),
                             ),
                           ),
@@ -150,9 +159,7 @@ class _SyncScreenState extends State<SyncScreen> {
                           const SizedBox(width: 12),
                           Expanded(
                             child: Text(
-                              engine != null && app.syncRunning
-                                  ? '运行中 · TCP/UDP 端口 ${engine.boundTcpPort}'
-                                  : '同步未运行',
+                              app.syncRunning ? '已开启' : '未运行',
                               style: TextStyle(
                                 fontSize: 12,
                                 color: app.syncRunning ? Colors.teal : Colors.orange,
@@ -165,11 +172,11 @@ class _SyncScreenState extends State<SyncScreen> {
                   ),
                 ),
               ),
-              const SizedBox(height: 8),
-              Text('自动发现的附近设备', style: Theme.of(context).textTheme.titleSmall),
+              const SizedBox(height: 10),
+              Text('附近设备', style: Theme.of(context).textTheme.titleSmall),
               const SizedBox(height: 6),
               if (engine == null)
-                const Text('同步引擎未启动')
+                const Text('同步未启动')
               else
                 StreamBuilder<List<SyncPeer>>(
                   stream: engine.peersStream,
@@ -181,58 +188,26 @@ class _SyncScreenState extends State<SyncScreen> {
                         padding: EdgeInsets.all(16),
                         child: Text(
                           '正在搜索附近设备…',
-                          style: TextStyle(color: Colors.grey, height: 1.6),
+                          style: TextStyle(color: Colors.grey),
                         ),
                       );
                     }
                     return Column(
                       children: [
                         for (final peer in peers)
-                          ListTile(
-                            selected: _selectedPeer?.key == peer.key,
-                            leading: Icon(
-                              _selectedPeer?.key == peer.key
-                                  ? Icons.radio_button_checked
-                                  : Icons.radio_button_off,
-                              size: 20,
+                          Card(
+                            margin: const EdgeInsets.symmetric(vertical: 3),
+                            child: ListTile(
+                              dense: true,
+                              leading: const Icon(Icons.devices_outlined, size: 22),
+                              title: Text(peer.name),
+                              subtitle: Text('${peer.ip}:${peer.port}'),
                             ),
-                            onTap: () => setState(() => _selectedPeer = peer),
-                            title: Text(peer.name),
-                            subtitle: Text('${peer.ip}:${peer.port}'),
                           ),
                       ],
                     );
                   },
                 ),
-              const SizedBox(height: 16),
-              Text('发送文件', style: Theme.of(context).textTheme.titleSmall),
-              const SizedBox(height: 6),
-              if (_selectedPeer == null)
-                const SizedBox.shrink()
-              else
-                for (final f in app.files)
-                  Card(
-                    child: ListTile(
-                      leading: const Icon(Icons.lock_outline, size: 20),
-                      title: Text(f),
-                      trailing: FilledButton.tonalIcon(
-                        icon: const Icon(Icons.send, size: 16),
-                        label: const Text('发送'),
-                        onPressed: () async {
-                          final err =
-                              await app.sendCurrentFileToPeer(_selectedPeer!, f);
-                          if (!context.mounted) return;
-                          ScaffoldMessenger.of(context).showSnackBar(
-                            SnackBar(
-                              content: Text(err == null
-                                  ? '已发送《$f》'
-                                  : '发送失败: $err'),
-                            ),
-                          );
-                        },
-                      ),
-                    ),
-                  ),
             ],
           );
         },
