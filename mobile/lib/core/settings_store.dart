@@ -105,6 +105,12 @@ class SettingsStore {
 
   Future<void> setSyncPort(int port) => _prefs.setInt('sync_port', port);
 
+  Future<String> getThemeMode() async =>
+      (await _prefs.getString('theme_mode')) ?? 'system';
+
+  Future<void> setThemeMode(String mode) =>
+      _prefs.setString('theme_mode', mode);
+
   Future<String?> getSyncName() => _prefs.getString('sync_name');
 
   Future<void> setSyncName(String name) => _prefs.setString('sync_name', name);

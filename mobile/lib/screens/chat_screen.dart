@@ -65,9 +65,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       _scrollToBottomSoon();
     } catch (e) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('发送失败: $e')),
-        );
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('发送失败: $e')));
       }
     } finally {
       if (mounted) setState(() => _sending = false);
@@ -163,9 +162,17 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                     key: ValueKey('chat-delete-${msg.id}'),
                     onTap: () => _confirmDelete(msg.id),
                     child: Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                      child: Text('删除',
-                          style: TextStyle(fontSize: 12, color: Colors.red.shade700)),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 6,
+                        vertical: 2,
+                      ),
+                      child: Text(
+                        '删除',
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: Colors.red.shade700,
+                        ),
+                      ),
                     ),
                   ),
                 ],
@@ -205,7 +212,9 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
               MarkdownBody(
                 data: msg.content,
                 styleSheet: buildMarkdownStyleSheet(context, fontSize: 17),
-                imageBuilder: buildDigestImageBuilder(session.doc.imagesByDigest),
+                imageBuilder: buildDigestImageBuilder(
+                  session.doc.imagesByDigest,
+                ),
                 onTapLink: onMarkdownLinkTap,
                 selectable: true,
                 shrinkWrap: true,
@@ -227,23 +236,25 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
           title: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Text(session.bareName,
-                  style: const TextStyle(fontSize: 17, fontFamily: kFontFamily)),
+              Text(
+                session.bareName,
+                style: const TextStyle(fontSize: 17, fontFamily: kFontFamily),
+              ),
               ListenableBuilder(
                 listenable: session,
                 builder: (context, _) {
                   final label = session.isSaving
                       ? '自动保存中…'
                       : session.hasUnsavedChanges
-                          ? '待自动保存'
-                          : '已自动保存 · 聊天模式';
+                      ? '待自动保存'
+                      : '已自动保存 · 聊天模式';
                   return Text(
                     label,
                     style: TextStyle(
                       fontSize: 11,
                       color: session.lastSaveError != null
-                          ? Colors.red.shade200
-                          : Colors.white70,
+                          ? Theme.of(context).colorScheme.error
+                          : Theme.of(context).colorScheme.onSurfaceVariant,
                     ),
                   );
                 },
@@ -255,15 +266,17 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
           children: [
             Expanded(
               child: session.doc.messages.isEmpty
-                  ? const Center(
-                      child: Text('暂无消息'),
-                    )
+                  ? const Center(child: Text('暂无消息'))
                   : ListView(
                       key: const Key('chat-message-list'),
                       controller: _scrollCtrl,
-                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 8,
+                      ),
                       children: [
-                        for (final msg in session.doc.messages) _buildMessageCard(context, msg),
+                        for (final msg in session.doc.messages)
+                          _buildMessageCard(context, msg),
                       ],
                     ),
             ),
@@ -286,7 +299,10 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                           hintText: '输入消息…',
                           border: OutlineInputBorder(),
                           isDense: true,
-                          contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 12),
+                          contentPadding: EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 12,
+                          ),
                         ),
                         style: const TextStyle(fontSize: 17),
                       ),

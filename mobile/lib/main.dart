@@ -58,23 +58,26 @@ class _SafeWritingMobileAppState extends State<SafeWritingMobileApp>
   @override
   Widget build(BuildContext context) {
     const schemeSeed = Color(0xFF7C3AED);
-    return MaterialApp(
-      title: 'Safe Writing',
-      navigatorKey: widget.app.navigatorKey,
-      scaffoldMessengerKey: widget.app.messengerKey,
-      debugShowCheckedModeBanner: false,
-      theme: ThemeData(
-        useMaterial3: true,
-        colorSchemeSeed: schemeSeed,
-        brightness: Brightness.light,
+    return ListenableBuilder(
+      listenable: widget.app,
+      builder: (context, _) => MaterialApp(
+        title: 'Safe Writing',
+        navigatorKey: widget.app.navigatorKey,
+        scaffoldMessengerKey: widget.app.messengerKey,
+        debugShowCheckedModeBanner: false,
+        theme: ThemeData(
+          useMaterial3: true,
+          colorSchemeSeed: schemeSeed,
+          brightness: Brightness.light,
+        ),
+        darkTheme: ThemeData(
+          useMaterial3: true,
+          colorSchemeSeed: schemeSeed,
+          brightness: Brightness.dark,
+        ),
+        themeMode: widget.app.themeMode,
+        home: FileListScreen(app: widget.app),
       ),
-      darkTheme: ThemeData(
-        useMaterial3: true,
-        colorSchemeSeed: schemeSeed,
-        brightness: Brightness.dark,
-      ),
-      themeMode: ThemeMode.system,
-      home: FileListScreen(app: widget.app),
     );
   }
 }

@@ -35,22 +35,66 @@ class ReaderGap extends ReaderItem {
 class ReaderImageBox extends ReaderItem {
   final Uint8List bytes;
 
-  const ReaderImageBox({required this.bytes, required double heightPx}) : super(heightPx);
+  const ReaderImageBox({required this.bytes, required double heightPx})
+    : super(heightPx);
 }
 
 class ReaderPage {
   final List<ReaderItem> items;
   final String chapterTitle;
+  final Set<int> passageIndices;
 
-  const ReaderPage({required this.items, required this.chapterTitle});
+  const ReaderPage({
+    required this.items,
+    required this.chapterTitle,
+    this.passageIndices = const <int>{},
+  });
 
-  double get totalHeightPx => items.fold<double>(0.0, (s, it) => s + it.heightPx);
+  double get totalHeightPx =>
+      items.fold<double>(0.0, (s, it) => s + it.heightPx);
 }
 
 double pageContentHeightBudget({required double pageHeight}) =>
     math.max(120.0, pageHeight - 96.0 - 8.0);
 
-double pageContentWidth({required double pageWidth}) => math.max(120.0, pageWidth - 52.0);
+double pageContentWidth({required double pageWidth}) =>
+    math.max(120.0, pageWidth - 52.0);
+
+class ReaderTocEntry {
+  final int passageIndex;
+  final String title;
+  final int pageIndex;
+
+  const ReaderTocEntry({
+    required this.passageIndex,
+    required this.title,
+    required this.pageIndex,
+  });
+}
+
+List<ReaderTocEntry> buildReaderToc(
+  List<PassageData> passages,
+  List<ReaderPage> pages,
+) {
+  final entries = <ReaderTocEntry>[];
+  for (var i = 0; i < passages.length; i++) {
+    final title = passages[i].title.trim();
+    if (title.isEmpty) continue;
+    var firstPage = -1;
+    for (var p = 0; p < pages.length; p++) {
+      if (pages[p].passageIndices.contains(i)) {
+        firstPage = p;
+        break;
+      }
+    }
+    if (firstPage >= 0) {
+      entries.add(
+        ReaderTocEntry(passageIndex: i, title: title, pageIndex: firstPage),
+      );
+    }
+  }
+  return entries;
+}
 
 class _LineFactory {
   final double contentWidth;
@@ -94,7 +138,10 @@ class _LineFactory {
   List<ReaderLine> layoutLines(String text, {required bool heading}) {
     final style = heading ? headingStyle : bodyStyle;
     final strut = heading ? headingStrut : bodyStrut;
-    const tb = TextHeightBehavior(applyHeightToFirstAscent: false, applyHeightToLastDescent: false);
+    const tb = TextHeightBehavior(
+      applyHeightToFirstAscent: false,
+      applyHeightToLastDescent: false,
+    );
     final tp = TextPainter(
       text: TextSpan(text: text, style: style),
       strutStyle: strut,
@@ -103,7 +150,9 @@ class _LineFactory {
       textHeightBehavior: tb,
     )..layout(maxWidth: contentWidth);
     final metrics = tp.computeLineMetrics();
-    final lineBoxHeight = metrics.isEmpty ? style.fontSize! * 1.52 : tp.height / metrics.length;
+    final lineBoxHeight = metrics.isEmpty
+        ? style.fontSize! * 1.52
+        : tp.height / metrics.length;
     final out = <ReaderLine>[];
     var offset = 0;
     for (var i = 0; i < metrics.length; i++) {
@@ -119,16 +168,19 @@ class _LineFactory {
           .replaceAll('\r', '')
           .replaceAll('\n', '')
           .trimRight();
-      out.add(ReaderLine(
-        text: s,
-        style: style,
-        strutStyle: strut,
-        textScaler: textScaler,
-        heightPx: lineBoxHeight,
-        isHeading: heading,
-      ));
+      out.add(
+        ReaderLine(
+          text: s,
+          style: style,
+          strutStyle: strut,
+          textScaler: textScaler,
+          heightPx: lineBoxHeight,
+          isHeading: heading,
+        ),
+      );
       offset = end;
-      while (offset < text.length && (text[offset] == '\n' || text[offset] == '\r')) {
+      while (offset < text.length &&
+          (text[offset] == '\n' || text[offset] == '\r')) {
         offset++;
       }
     }
@@ -139,7 +191,10 @@ class _LineFactory {
 
 String _cleanInlineMarkdown(String raw) {
   var s = raw.replaceAll('**', '').replaceAll('__', '').replaceAll('`', '');
-  s = s.replaceAllMapped(RegExp(r'^(\s*)-\s+', multiLine: true), (m) => '${m[1]}• ');
+  s = s.replaceAllMapped(
+    RegExp(r'^(\s*)-\s+', multiLine: true),
+    (m) => '${m[1]}• ',
+  );
   return s;
 }
 
@@ -168,6 +223,7 @@ List<ReaderPage> paginatePassages({
   var curItems = <ReaderItem>[];
   var usedPx = 0.0;
   var curChapter = '';
+  var curPassageIndices = <int>{};
 
   void flush() {
     while (curItems.isNotEmpty && curItems.last is ReaderGap) {
@@ -177,8 +233,15 @@ List<ReaderPage> paginatePassages({
       usedPx = 0.0;
       return;
     }
-    pages.add(ReaderPage(items: List<ReaderItem>.of(curItems), chapterTitle: curChapter));
+    pages.add(
+      ReaderPage(
+        items: List<ReaderItem>.of(curItems),
+        chapterTitle: curChapter,
+        passageIndices: Set<int>.unmodifiable(curPassageIndices),
+      ),
+    );
     curItems = <ReaderItem>[];
+    curPassageIndices = <int>{};
     usedPx = 0.0;
   }
 
@@ -193,6 +256,7 @@ List<ReaderPage> paginatePassages({
     required List<ReaderLine> lines,
     required double gapAfterPx,
     required String chapter,
+    required int passageIdx,
   }) {
     if (lines.isEmpty) return;
     var idx = 0;
@@ -215,6 +279,7 @@ List<ReaderPage> paginatePassages({
       if (k >= totalLeft) {
         for (var i = 0; i < totalLeft; i++) {
           curItems.add(lines[idx + i]);
+          curPassageIndices.add(passageIdx);
         }
         usedPx += sum;
         addGap(gapAfterPx);
@@ -235,6 +300,7 @@ List<ReaderPage> paginatePassages({
 
       for (var i = 0; i < placeK; i++) {
         curItems.add(lines[idx + i]);
+        curPassageIndices.add(passageIdx);
         usedPx += lines[idx + i].heightPx;
       }
       flush();
@@ -242,18 +308,32 @@ List<ReaderPage> paginatePassages({
     }
   }
 
-  for (final p in passages) {
+  for (var passageIdx = 0; passageIdx < passages.length; passageIdx++) {
+    final p = passages[passageIdx];
     final title = p.title.trim();
     final content = p.content;
 
     if (title.isNotEmpty) {
-      final headingLines = factory.layoutLines(_cleanInlineMarkdown(title), heading: true);
+      final headingLines = factory.layoutLines(
+        _cleanInlineMarkdown(title),
+        heading: true,
+      );
       // Keep heading with following body: if page has too little room even for heading + gap, new page.
-      if (usedPx > 0 && usedPx + headingLines.fold<double>(0, (s, l) => s + l.heightPx) + headingGapPx > maxPagePx && curItems.isNotEmpty) {
+      if (usedPx > 0 &&
+          usedPx +
+                  headingLines.fold<double>(0, (s, l) => s + l.heightPx) +
+                  headingGapPx >
+              maxPagePx &&
+          curItems.isNotEmpty) {
         // Only move heading if page is already more than half full so chapter breaks look natural.
         if (usedPx > maxPagePx * 0.35) flush();
       }
-      packLineBlock(lines: headingLines, gapAfterPx: headingGapPx, chapter: p.title);
+      packLineBlock(
+        lines: headingLines,
+        gapAfterPx: headingGapPx,
+        chapter: p.title,
+        passageIdx: passageIdx,
+      );
     }
 
     final blocks = content.split(RegExp(r'\n\s*\n'));
@@ -268,6 +348,7 @@ List<ReaderPage> paginatePassages({
         if (imgBytes != null && imgBytes.isNotEmpty) {
           flush();
           curChapter = p.title;
+          curPassageIndices.add(passageIdx);
           final imgH = math.min(maxPagePx, math.max(80.0, maxPagePx * 0.82));
           curItems.add(ReaderImageBox(bytes: imgBytes, heightPx: imgH));
           usedPx += imgH;
@@ -277,8 +358,16 @@ List<ReaderPage> paginatePassages({
         }
       }
 
-      final lines = factory.layoutLines(_cleanInlineMarkdown(block), heading: false);
-      packLineBlock(lines: lines, gapAfterPx: paraGapPx, chapter: p.title);
+      final lines = factory.layoutLines(
+        _cleanInlineMarkdown(block),
+        heading: false,
+      );
+      packLineBlock(
+        lines: lines,
+        gapAfterPx: paraGapPx,
+        chapter: p.title,
+        passageIdx: passageIdx,
+      );
     }
   }
   flush();

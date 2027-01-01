@@ -110,9 +110,9 @@ class _FileListScreenState extends State<FileListScreen> {
     if (session == null || !mounted) return;
 
     if (session.isChat) {
-      await Navigator.of(context).push(
-        MaterialPageRoute(builder: (_) => ChatScreen(session: session)),
-      );
+      await Navigator.of(
+        context,
+      ).push(MaterialPageRoute(builder: (_) => ChatScreen(session: session)));
       await _refreshAll();
       return;
     }
@@ -126,8 +126,10 @@ class _FileListScreenState extends State<FileListScreen> {
           children: [
             Padding(
               padding: const EdgeInsets.all(16),
-              child: Text('打开方式',
-                  style: Theme.of(context).textTheme.titleMedium),
+              child: Text(
+                '打开方式',
+                style: Theme.of(context).textTheme.titleMedium,
+              ),
             ),
             ListTile(
               key: const Key('open-reader-mode-tile'),
@@ -150,22 +152,31 @@ class _FileListScreenState extends State<FileListScreen> {
     if (mode == 'read') {
       app.enterReaderMode();
       await Navigator.of(context).push(
-        MaterialPageRoute(builder: (_) => ReaderScreen(session: app.session!, settings: app.settings)),
+        MaterialPageRoute(
+          builder: (_) =>
+              ReaderScreen(session: app.session!, settings: app.settings),
+        ),
       );
     } else {
       await Navigator.of(context).push(
-        MaterialPageRoute(builder: (_) => EditorScreen(session: app.session!, settings: app.settings)),
+        MaterialPageRoute(
+          builder: (_) =>
+              EditorScreen(session: app.session!, settings: app.settings),
+        ),
       );
     }
     await _refreshAll();
   }
 
   Future<void> _showNewFileDialog() async {
-    final created = await showDialog<({String name, String password, DocMode mode, bool savePw})>(
-      context: context,
-      barrierDismissible: false,
-      builder: (_) => _NewFileDialog(fileStore: app.fileStore),
-    );
+    final created =
+        await showDialog<
+          ({String name, String password, DocMode mode, bool savePw})
+        >(
+          context: context,
+          barrierDismissible: false,
+          builder: (_) => _NewFileDialog(fileStore: app.fileStore),
+        );
     if (created == null || !mounted) return;
 
     var savePw = created.savePw;
@@ -179,7 +190,11 @@ class _FileListScreenState extends State<FileListScreen> {
     if (!mounted) return;
     final cipher = _buildInitialCipher(created.mode, created.password);
     await app.fileStore.writeEncrypted(created.name, cipher);
-    final err = await app.unlockManually(created.name, created.password, savePassword: savePw);
+    final err = await app.unlockManually(
+      created.name,
+      created.password,
+      savePassword: savePw,
+    );
     await app.refreshFiles();
     if (!mounted) return;
     if (err != null) {
@@ -196,9 +211,78 @@ class _FileListScreenState extends State<FileListScreen> {
     final doc = SafeDocument(
       mode: DocMode.article,
       nextId: 1,
-      passages: [PassageData(id: 0, title: timestampPassageTitle(), content: '')],
+      passages: [
+        PassageData(id: 0, title: timestampPassageTitle(), content: ''),
+      ],
     );
     return encryptSafeDocument(doc, password);
+  }
+
+  Future<void> _showThemeSheet() async {
+    await showModalBottomSheet(
+      context: context,
+      builder: (sheetCtx) {
+        final mode = app.themeMode;
+        Widget option(
+          String key,
+          ThemeMode value,
+          String label,
+          IconData icon,
+        ) {
+          final selected = mode == value;
+          return ListTile(
+            key: Key(key),
+            leading: Icon(icon),
+            title: Text(label),
+            trailing: selected
+                ? Icon(
+                    Icons.check,
+                    color: Theme.of(sheetCtx).colorScheme.primary,
+                  )
+                : null,
+            onTap: () async {
+              await app.setThemeMode(value);
+              if (sheetCtx.mounted) Navigator.of(sheetCtx).pop();
+            },
+          );
+        }
+
+        return SafeArea(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(20, 16, 20, 8),
+                child: Text(
+                  '主题',
+                  style: Theme.of(sheetCtx).textTheme.titleLarge,
+                ),
+              ),
+              option(
+                'theme-option-system',
+                ThemeMode.system,
+                '跟随系统',
+                Icons.brightness_auto_outlined,
+              ),
+              option(
+                'theme-option-light',
+                ThemeMode.light,
+                '浅色',
+                Icons.light_mode_outlined,
+              ),
+              option(
+                'theme-option-dark',
+                ThemeMode.dark,
+                '深色',
+                Icons.dark_mode_outlined,
+              ),
+              const SizedBox(height: 8),
+            ],
+          ),
+        );
+      },
+    );
   }
 
   Future<void> _showAppPinSettingsSheet() async {
@@ -224,7 +308,12 @@ class _FileListScreenState extends State<FileListScreen> {
                 Text(
                   hasPin ? '状态：已设置应用 PIN' : '状态：尚未设置应用 PIN（保存密码前需先设置）',
                   key: const Key('app-pin-status-text'),
-                  style: TextStyle(fontWeight: FontWeight.w600, color: hasPin ? Colors.teal.shade700 : Colors.orange.shade800),
+                  style: TextStyle(
+                    fontWeight: FontWeight.w600,
+                    color: hasPin
+                        ? Colors.teal.shade700
+                        : Colors.orange.shade800,
+                  ),
                 ),
                 const SizedBox(height: 14),
                 SizedBox(
@@ -275,7 +364,13 @@ class _FileListScreenState extends State<FileListScreen> {
               Row(
                 children: [
                   const Expanded(
-                    child: Text('发送到设备', style: TextStyle(fontSize: 17, fontWeight: FontWeight.w600)),
+                    child: Text(
+                      '发送到设备',
+                      style: TextStyle(
+                        fontSize: 17,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
                   ),
                   IconButton(
                     key: const Key('send-peer-refresh-btn'),
@@ -299,7 +394,10 @@ class _FileListScreenState extends State<FileListScreen> {
                     return const Padding(
                       padding: EdgeInsets.symmetric(vertical: 26),
                       child: Center(
-                        child: Text('正在搜索附近设备…', style: TextStyle(color: Colors.grey)),
+                        child: Text(
+                          '正在搜索附近设备…',
+                          style: TextStyle(color: Colors.grey),
+                        ),
                       ),
                     );
                   }
@@ -316,12 +414,20 @@ class _FileListScreenState extends State<FileListScreen> {
                             key: ValueKey('send-peer-item-${peer.id}'),
                             leading: const Icon(Icons.devices_outlined),
                             title: Text(peer.name),
-                            subtitle: Text('${peer.ip}:${peer.port}', style: const TextStyle(fontSize: 12)),
+                            subtitle: Text(
+                              '${peer.ip}:${peer.port}',
+                              style: const TextStyle(fontSize: 12),
+                            ),
                             onTap: () async {
                               Navigator.of(sheetCtx).pop();
-                              final err = await app.sendCurrentFileToPeer(peer, bareName);
+                              final err = await app.sendCurrentFileToPeer(
+                                peer,
+                                bareName,
+                              );
                               app.showToast(
-                                err == null ? '已发送《$bareName》到 ${peer.name}' : '发送失败: $err',
+                                err == null
+                                    ? '已发送《$bareName》到 ${peer.name}'
+                                    : '发送失败: $err',
                                 isError: err != null,
                               );
                             },
@@ -349,8 +455,10 @@ class _FileListScreenState extends State<FileListScreen> {
           mainAxisSize: MainAxisSize.min,
           children: [
             ListTile(
-              title: Text('《$bareName》',
-                  style: Theme.of(context).textTheme.titleMedium),
+              title: Text(
+                '《$bareName》',
+                style: Theme.of(context).textTheme.titleMedium,
+              ),
             ),
             SwitchListTile(
               key: const Key('manage-saved-password-switch'),
@@ -380,9 +488,14 @@ class _FileListScreenState extends State<FileListScreen> {
               },
             ),
             ListTile(
-              leading: Icon(Icons.delete_forever_outlined, color: Colors.red.shade700),
-              title: Text('删除笔记本文件《$bareName》',
-                  style: TextStyle(color: Colors.red.shade700)),
+              leading: Icon(
+                Icons.delete_forever_outlined,
+                color: Colors.red.shade700,
+              ),
+              title: Text(
+                '删除笔记本文件《$bareName》',
+                style: TextStyle(color: Colors.red.shade700),
+              ),
               onTap: () async {
                 Navigator.of(sheetCtx).pop();
                 final confirm = await showDialog<bool>(
@@ -396,7 +509,9 @@ class _FileListScreenState extends State<FileListScreen> {
                         child: const Text('取消'),
                       ),
                       FilledButton(
-                        style: FilledButton.styleFrom(backgroundColor: Colors.red.shade700),
+                        style: FilledButton.styleFrom(
+                          backgroundColor: Colors.red.shade700,
+                        ),
                         onPressed: () => Navigator.of(c).pop(true),
                         child: const Text('删除'),
                       ),
@@ -431,11 +546,25 @@ class _FileListScreenState extends State<FileListScreen> {
                 Image.asset('assets/icon/app_icon.png', width: 28, height: 28),
                 const SizedBox(width: 10),
                 const Flexible(
-                  child: Text('Safe Writing', maxLines: 1, overflow: TextOverflow.ellipsis),
+                  child: Text(
+                    'Safe Writing',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
                 ),
               ],
             ),
             actions: [
+              IconButton(
+                key: const Key('open-theme-settings-btn'),
+                tooltip: '主题设置',
+                icon: Icon(switch (app.themeMode) {
+                  ThemeMode.dark => Icons.dark_mode_outlined,
+                  ThemeMode.light => Icons.light_mode_outlined,
+                  ThemeMode.system => Icons.brightness_6_outlined,
+                }),
+                onPressed: _showThemeSheet,
+              ),
               IconButton(
                 key: const Key('open-app-pin-settings-btn'),
                 tooltip: '应用 PIN 设置',
@@ -461,11 +590,16 @@ class _FileListScreenState extends State<FileListScreen> {
                       : Column(
                           mainAxisSize: MainAxisSize.min,
                           children: [
-                            Icon(Icons.folder_open_outlined,
-                                size: 56, color: Colors.grey.shade500),
+                            Icon(
+                              Icons.folder_open_outlined,
+                              size: 56,
+                              color: Colors.grey.shade500,
+                            ),
                             const SizedBox(height: 12),
-                            Text('还没有加密笔记本',
-                                style: TextStyle(color: Colors.grey.shade600)),
+                            Text(
+                              '还没有加密笔记本',
+                              style: TextStyle(color: Colors.grey.shade600),
+                            ),
                             const SizedBox(height: 6),
                           ],
                         ),
@@ -481,16 +615,24 @@ class _FileListScreenState extends State<FileListScreen> {
                         builder: (context) {
                           final saved = _savedPwMap[name] ?? false;
                           return Card(
-                            margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+                            margin: const EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 4,
+                            ),
                             child: ListTile(
                               key: ValueKey('file-item-$name'),
                               leading: Icon(
-                                saved ? Icons.lock_rounded : Icons.description_outlined,
+                                saved
+                                    ? Icons.lock_rounded
+                                    : Icons.description_outlined,
                                 color: saved
                                     ? Theme.of(context).colorScheme.primary
                                     : null,
                               ),
-                              title: Text(name, style: const TextStyle(fontSize: 17)),
+                              title: Text(
+                                name,
+                                style: const TextStyle(fontSize: 17),
+                              ),
                               trailing: IconButton(
                                 icon: const Icon(Icons.more_vert),
                                 tooltip: '密码与文件管理',
@@ -557,9 +699,8 @@ class _NewFileDialogState extends State<_NewFileDialog> {
         return;
       }
       if (!mounted) return;
-      Navigator.of(context).pop(
-        (name: clean, password: p1, mode: _mode, savePw: _savePw),
-      );
+      Navigator.of(context)
+          .pop((name: clean, password: p1, mode: _mode, savePw: _savePw));
     } on FileStoreException catch (e) {
       setState(() => _error = e.message);
     }
@@ -588,7 +729,10 @@ class _NewFileDialogState extends State<_NewFileDialog> {
                 labelText: '文件名',
                 border: inputDecoBorder,
                 isDense: true,
-                contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                contentPadding: EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 10,
+                ),
               ),
             ),
             const SizedBox(height: 8),
@@ -622,7 +766,10 @@ class _NewFileDialogState extends State<_NewFileDialog> {
                 labelText: '密码',
                 border: inputDecoBorder,
                 isDense: true,
-                contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                contentPadding: EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 10,
+                ),
               ),
             ),
             const SizedBox(height: 8),
@@ -636,13 +783,19 @@ class _NewFileDialogState extends State<_NewFileDialog> {
                 labelText: '确认密码',
                 border: inputDecoBorder,
                 isDense: true,
-                contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                contentPadding: EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 10,
+                ),
               ),
             ),
             if (_error != null)
               Padding(
                 padding: const EdgeInsets.only(top: 6),
-                child: Text(_error!, style: TextStyle(color: Colors.red.shade700, fontSize: 12)),
+                child: Text(
+                  _error!,
+                  style: TextStyle(color: Colors.red.shade700, fontSize: 12),
+                ),
               ),
             CheckboxListTile(
               key: const Key('new-file-save-pw-checkbox'),
@@ -675,15 +828,11 @@ class _NewFileDialogState extends State<_NewFileDialog> {
   }
 }
 
-
 class _PasswordPromptDialog extends StatefulWidget {
   final String bareName;
   final Future<String?> Function(String password, bool savePassword) onSubmit;
 
-  const _PasswordPromptDialog({
-    required this.bareName,
-    required this.onSubmit,
-  });
+  const _PasswordPromptDialog({required this.bareName, required this.onSubmit});
 
   @override
   State<_PasswordPromptDialog> createState() => _PasswordPromptDialogState();
@@ -744,7 +893,9 @@ class _PasswordPromptDialogState extends State<_PasswordPromptDialog> {
                 errorText: _error,
                 border: const OutlineInputBorder(),
                 suffixIcon: IconButton(
-                  icon: Icon(_obscure ? Icons.visibility_off : Icons.visibility),
+                  icon: Icon(
+                    _obscure ? Icons.visibility_off : Icons.visibility,
+                  ),
                   onPressed: () => setState(() => _obscure = !_obscure),
                 ),
               ),
@@ -754,7 +905,9 @@ class _PasswordPromptDialogState extends State<_PasswordPromptDialog> {
               key: const Key('save-password-checkbox'),
               contentPadding: EdgeInsets.zero,
               value: _savePw,
-              onChanged: _busy ? null : (v) => setState(() => _savePw = v ?? false),
+              onChanged: _busy
+                  ? null
+                  : (v) => setState(() => _savePw = v ?? false),
               title: const Text('保存密码到手机', style: TextStyle(fontSize: 14)),
               controlAffinity: ListTileControlAffinity.leading,
             ),
@@ -791,7 +944,9 @@ class _ModeChoiceButton extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    final bg = selected ? scheme.primaryContainer : scheme.surfaceContainerHighest;
+    final bg = selected
+        ? scheme.primaryContainer
+        : scheme.surfaceContainerHighest;
     final fg = selected ? scheme.onPrimaryContainer : scheme.onSurface;
     return Material(
       color: bg,
@@ -816,7 +971,11 @@ class _ModeChoiceButton extends StatelessWidget {
               textAlign: TextAlign.center,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
-              style: TextStyle(fontSize: 14, fontWeight: selected ? FontWeight.w600 : FontWeight.w400, color: fg),
+              style: TextStyle(
+                fontSize: 14,
+                fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
+                color: fg,
+              ),
             ),
           ),
         ),

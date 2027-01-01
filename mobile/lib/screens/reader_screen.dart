@@ -12,13 +12,18 @@ class ReaderScreen extends StatefulWidget {
   final VaultSession session;
   final SettingsStore settings;
 
-  const ReaderScreen({super.key, required this.session, required this.settings});
+  const ReaderScreen({
+    super.key,
+    required this.session,
+    required this.settings,
+  });
 
   @override
   State<ReaderScreen> createState() => _ReaderScreenState();
 }
 
-class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver {
+class _ReaderScreenState extends State<ReaderScreen>
+    with WidgetsBindingObserver {
   List<ReaderPage> _pages = const [];
   PageController? _pageController;
   int _pageIndex = 0;
@@ -59,7 +64,8 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
   }
 
   void _ensurePagesFor(Size area) {
-    final key = '${area.width.toStringAsFixed(1)}x${area.height.toStringAsFixed(1)}|${_fontSize.toStringAsFixed(1)}';
+    final key =
+        '${area.width.toStringAsFixed(1)}x${area.height.toStringAsFixed(1)}|${_fontSize.toStringAsFixed(1)}';
     if (_pagesKey == key && _pageController != null) return;
     final firstTime = _pagesKey == null && _pageController == null;
     final keepPage = _pageIndex;
@@ -71,7 +77,10 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
       textScaler: MediaQuery.textScalerOf(context),
       imagesByDigest: session.doc.imagesByDigest,
     );
-    final target = (firstTime ? _initialSavedPage : keepPage).clamp(0, newPages.length - 1);
+    final target = (firstTime ? _initialSavedPage : keepPage).clamp(
+      0,
+      newPages.length - 1,
+    );
     final oldPc = _pageController;
     _pages = newPages;
     _pagesKey = key;
@@ -121,6 +130,107 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     );
   }
 
+  int? _activeTocPassage(List<ReaderTocEntry> entries) {
+    int? active;
+    for (final e in entries) {
+      if (e.pageIndex <= _pageIndex) active = e.passageIndex;
+    }
+    return active ?? (entries.isNotEmpty ? entries.first.passageIndex : null);
+  }
+
+  Future<void> _showTocSheet() async {
+    if (!_posLoaded || _pages.isEmpty) return;
+    final entries = buildReaderToc(session.doc.passages, _pages);
+    final activePassage = _activeTocPassage(entries);
+    final accent = Theme.of(context).colorScheme.primary;
+    setState(() => _chromeVisible = false);
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (sheetCtx) {
+        final maxH = MediaQuery.sizeOf(sheetCtx).height * 0.72;
+        return SafeArea(
+          child: ConstrainedBox(
+            constraints: BoxConstraints(maxHeight: maxH),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 12, 8, 8),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          '目录',
+                          style: Theme.of(sheetCtx).textTheme.titleLarge,
+                        ),
+                      ),
+                      IconButton(
+                        tooltip: '关闭',
+                        icon: const Icon(Icons.close),
+                        onPressed: () => Navigator.of(sheetCtx).pop(),
+                      ),
+                    ],
+                  ),
+                ),
+                const Divider(height: 1),
+                Flexible(
+                  child: entries.isEmpty
+                      ? const Padding(
+                          padding: EdgeInsets.all(32),
+                          child: Text('暂无章节'),
+                        )
+                      : ListView.builder(
+                          shrinkWrap: true,
+                          itemCount: entries.length,
+                          itemBuilder: (ctx, idx) {
+                            final e = entries[idx];
+                            final active = e.passageIndex == activePassage;
+                            return ListTile(
+                              key: ValueKey(
+                                'reader-toc-item-${e.passageIndex}',
+                              ),
+                              selected: active,
+                              title: Text(
+                                e.title,
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontFamily: kFontFamily,
+                                  fontWeight: active
+                                      ? FontWeight.w700
+                                      : FontWeight.w400,
+                                  color: active ? accent : null,
+                                ),
+                              ),
+                              trailing: Text(
+                                '第 ${e.pageIndex + 1} 页',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: Theme.of(ctx)
+                                      .colorScheme
+                                      .onSurfaceVariant,
+                                ),
+                              ),
+                              onTap: () {
+                                Navigator.of(sheetCtx).pop();
+                                _goToPage(e.pageIndex, animate: false);
+                              },
+                            );
+                          },
+                        ),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+    if (mounted) {
+      await SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+    }
+  }
+
   void _changeFontSize(double delta) {
     final next = (_fontSize + delta).clamp(15.0, 30.0);
     if (next == _fontSize) return;
@@ -130,7 +240,8 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.paused || state == AppLifecycleState.inactive) {
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.inactive) {
       _savePositionNow();
     }
   }
@@ -160,31 +271,35 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     final out = <Widget>[];
     for (final it in p.items) {
       if (it is ReaderLine) {
-        out.add(SizedBox(
-          height: it.heightPx,
-          width: double.infinity,
-          child: Text(
-            it.text,
-            style: it.style.copyWith(color: _paperFg),
-            strutStyle: it.strutStyle,
-            textScaler: it.textScaler,
-            maxLines: 1,
-            softWrap: false,
-            overflow: TextOverflow.visible,
-            textHeightBehavior: const TextHeightBehavior(
-              applyHeightToFirstAscent: false,
-              applyHeightToLastDescent: false,
+        out.add(
+          SizedBox(
+            height: it.heightPx,
+            width: double.infinity,
+            child: Text(
+              it.text,
+              style: it.style.copyWith(color: _paperFg),
+              strutStyle: it.strutStyle,
+              textScaler: it.textScaler,
+              maxLines: 1,
+              softWrap: false,
+              overflow: TextOverflow.visible,
+              textHeightBehavior: const TextHeightBehavior(
+                applyHeightToFirstAscent: false,
+                applyHeightToLastDescent: false,
+              ),
             ),
           ),
-        ));
+        );
       } else if (it is ReaderGap) {
         out.add(SizedBox(height: it.heightPx, width: double.infinity));
       } else if (it is ReaderImageBox) {
-        out.add(SizedBox(
-          height: it.heightPx,
-          width: double.infinity,
-          child: Image.memory(it.bytes, fit: BoxFit.contain),
-        ));
+        out.add(
+          SizedBox(
+            height: it.heightPx,
+            width: double.infinity,
+            child: Image.memory(it.bytes, fit: BoxFit.contain),
+          ),
+        );
       }
     }
     return out;
@@ -195,7 +310,8 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
     final chromeBg = Theme.of(context).brightness == Brightness.dark
         ? const Color(0xEE222222)
         : const Color(0xF5F5F5F5);
-    final currentPage = (_pages.isNotEmpty && _pageIndex >= 0 && _pageIndex < _pages.length)
+    final currentPage =
+        (_pages.isNotEmpty && _pageIndex >= 0 && _pageIndex < _pages.length)
         ? _pages[_pageIndex]
         : null;
 
@@ -266,7 +382,10 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
                 child: SafeArea(
                   bottom: false,
                   child: Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 6,
+                      vertical: 4,
+                    ),
                     child: Row(
                       children: [
                         IconButton(
@@ -275,11 +394,32 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
                           onPressed: () => Navigator.of(context).maybePop(),
                         ),
                         Expanded(
-                          child: Text(
-                            currentPage.chapterTitle,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(fontFamily: kFontFamily, color: _paperFg, fontSize: 15),
+                          child: InkWell(
+                            key: const Key('reader-current-chapter-title'),
+                            borderRadius: BorderRadius.circular(6),
+                            onTap: _showTocSheet,
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(
+                                vertical: 8,
+                                horizontal: 4,
+                              ),
+                              child: Text(
+                                currentPage.chapterTitle,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontFamily: kFontFamily,
+                                  color: _paperFg,
+                                  fontSize: 15,
+                                ),
+                              ),
+                            ),
                           ),
+                        ),
+                        IconButton(
+                          key: const Key('reader-toc-btn'),
+                          tooltip: '目录',
+                          icon: const Icon(Icons.format_list_bulleted),
+                          onPressed: _showTocSheet,
                         ),
                         IconButton(
                           tooltip: '调小字号',
@@ -311,7 +451,9 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
                     mainAxisAlignment: MainAxisAlignment.spaceEvenly,
                     children: [
                       TextButton.icon(
-                        onPressed: _pageIndex > 0 ? () => _goToPage(_pageIndex - 1) : null,
+                        onPressed: _pageIndex > 0
+                            ? () => _goToPage(_pageIndex - 1)
+                            : null,
                         icon: const Icon(Icons.chevron_left),
                         label: const Text('上一页'),
                       ),
@@ -324,7 +466,10 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
                             ? () => _goToPage(_pageIndex + 1)
                             : null,
                         icon: const Icon(Icons.chevron_right),
-                        label: const Text('下一页', textDirection: TextDirection.rtl),
+                        label: const Text(
+                          '下一页',
+                          textDirection: TextDirection.rtl,
+                        ),
                       ),
                     ],
                   ),

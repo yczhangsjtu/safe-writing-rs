@@ -160,12 +160,44 @@ class AppController extends ChangeNotifier {
   final List<IncomingTransfer> _incomingQueue = [];
   bool _processingIncoming = false;
   bool confirmReceive = false;
+  ThemeMode themeMode = ThemeMode.system;
+
+  static ThemeMode parseThemeMode(String raw) {
+    switch (raw) {
+      case 'dark':
+        return ThemeMode.dark;
+      case 'light':
+        return ThemeMode.light;
+      default:
+        return ThemeMode.system;
+    }
+  }
+
+  static String themeModeStorageValue(ThemeMode mode) {
+    switch (mode) {
+      case ThemeMode.dark:
+        return 'dark';
+      case ThemeMode.light:
+        return 'light';
+      case ThemeMode.system:
+        return 'system';
+    }
+  }
+
+  Future<void> setThemeMode(ThemeMode mode) async {
+    if (themeMode == mode) return;
+    themeMode = mode;
+    await settings.setThemeMode(themeModeStorageValue(mode));
+    notifyListeners();
+  }
+
   StreamSubscription<IncomingReceiveRequest>? _receiveReqSub;
   final List<IncomingReceiveRequest> _receiveReqQueue = [];
   bool _processingReceiveReq = false;
 
   Future<void> initialize({bool startSync = true}) async {
     confirmReceive = await settings.getConfirmReceiveFiles();
+    themeMode = parseThemeMode(await settings.getThemeMode());
     await refreshFiles();
     if (startSync) {
       try {
