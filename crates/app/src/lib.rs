@@ -4049,6 +4049,21 @@ pub fn run_from_args() -> std::process::ExitCode {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn set_dock_icon() {
+    use objc2::{AnyThread as _, MainThreadMarker};
+    use objc2_app_kit::{NSApplication, NSImage};
+    use objc2_foundation::NSData;
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let data = NSData::with_bytes(include_bytes!("../assets/icon.png"));
+    if let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) {
+        unsafe { NSApplication::sharedApplication(mtm).setApplicationIconImage(Some(&image)) };
+    }
+}
+
 pub fn run(opts: LaunchOptions) -> bool {
     let ok_flag = Arc::new(AtomicBool::new(!opts.smoke_test));
     let ok_for_app = ok_flag.clone();
@@ -4077,6 +4092,8 @@ pub fn run(opts: LaunchOptions) -> bool {
         .run(move |cx| {
             cx.set_quit_mode(gpui::QuitMode::LastWindowClosed);
             gpui_kit::init(cx);
+            #[cfg(target_os = "macos")]
+            set_dock_icon();
             if let Err(e) = register_app_fonts(cx) {
                 eprintln!("font registration warning: {e}");
             }
