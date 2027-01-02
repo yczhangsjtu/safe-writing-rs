@@ -2495,3 +2495,38 @@ fn drag_reorder_shows_target_indicator_and_drops_at_indicated_slot(cx: &mut Test
     assert_eq!(cancelled_titles, end_titles);
     assert!(vcx.debug_bounds("passage-drop-indicator").is_none());
 }
+
+#[gpui::test]
+fn editor_title_input_has_enough_height_and_line_height_to_avoid_top_clipping(
+    cx: &mut TestAppContext,
+) {
+    init_test_app(cx);
+    let tmp = tempfile::tempdir().unwrap();
+    let (core, config_path) = make_session_core(tmp.path(), false);
+    let (view, vcx) = mount_root(cx, core, config_path);
+    draw(vcx);
+    draw(vcx);
+
+    let (input_bounds, text_bounds, line_height) = vcx.update(|_, cx| {
+        let state = view.read(cx).title_input.read(cx);
+        (
+            state.input_bounds(),
+            state.text_bounds(),
+            state.line_height(),
+        )
+    });
+    let lh = line_height.expect("title text laid out");
+    assert!(
+        lh >= gpui::px(38.),
+        "title line height should be ~40px instead of 20px, got {:?}",
+        lh
+    );
+    let tb = text_bounds.expect("title text bounds available");
+    assert!(
+        tb.origin.y >= input_bounds.origin.y - gpui::px(0.5)
+            && tb.bottom() <= input_bounds.bottom() + gpui::px(0.5),
+        "laid-out title text must sit inside title input bounds without top clipping: text={:?} input={:?}",
+        tb,
+        input_bounds
+    );
+}

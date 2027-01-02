@@ -3711,7 +3711,9 @@ impl SafeWritingView {
                                         .appearance(false)
                                         .bordered(false)
                                         .w_full()
-                                        .h(px(42.))
+                                        .h(px(48.))
+                                        .py_0()
+                                        .line_height(px(40.))
                                         .text_size(px(26.))
                                         .text_color(pal.text_primary),
                                 ),
