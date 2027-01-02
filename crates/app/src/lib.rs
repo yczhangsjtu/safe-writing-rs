@@ -33,7 +33,6 @@ use gpui_kit::component::{
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
     resizable::{ResizableState, h_resizable, resizable_panel},
     tooltip::Tooltip,
-    window_border,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use markdown_editor::{BlockEditor, BlockEditorEvent, BlockEditorState, ClipboardPolicy};
@@ -2306,13 +2305,11 @@ impl Render for SafeWritingView {
         } else {
             root
         };
-        let root = if self.chat_menu_open.is_some() {
+        if self.chat_menu_open.is_some() {
             root.child(self.render_chat_context_menu(&weak, &pal, window))
         } else {
             root
-        };
-
-        window_border().child(root)
+        }
     }
 }
 
